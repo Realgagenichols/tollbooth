@@ -279,8 +279,7 @@ class TestSessionStart:
 
     # R9 scenario: session start without secrets
     def test_config_digest_not_config_contents(self, tmp_path):
-        from tollbooth.config import load_config
-        from tollbooth.main import _config_digest
+        from tollbooth.config import config_digest, load_config
 
         config_path = tmp_path / "tollbooth.yaml"
         config_path.write_text(
@@ -292,14 +291,23 @@ class TestSessionStart:
             encoding="utf-8",
         )
         config = load_config(config_path)
-        digest = _config_digest(config)
+        digest = config_digest(config)
         assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
-        assert _config_digest(config) == digest  # deterministic
+        assert config_digest(config) == digest  # deterministic
 
         stream = io.StringIO()
         logger = AuditLogger(stream)
         logger.session_start(gateway_version="0.1.0", config_digest=digest)
         assert "sentinel-env-secret-77" not in stream.getvalue()
+
+    def test_gateway_version_resolves_distribution_name(self):
+        """D2: the distribution is `mcp-tollbooth`; querying the import name
+        `tollbooth` raised PackageNotFoundError and recorded "unknown"."""
+        from tollbooth.config import gateway_version
+
+        # Installed under test — must resolve a real version, never "unknown".
+        assert gateway_version() != "unknown"
+        assert gateway_version()[0].isdigit()
 
 
 class TestChainResume:
@@ -509,7 +517,7 @@ class TestPayloadRecording:
         pipeline.process_result(call, "key AKIAIOSFODNN7EXAMPLE end")
         request_event, result_event = events(stream)
         assert request_event["args"] == {"path": "/tmp/x"}
-        assert "[REDACTED:aws-access-key]" in result_event["content"]
+        assert "[REDACTED-IN-TRANSIT:aws-access-key]" in result_event["content"]
         assert "AKIAIOSFODNN7EXAMPLE" not in stream.getvalue()
 
     def test_full_mode_records_clean_result_content(self):
@@ -616,7 +624,7 @@ class TestQueryAndReplay:
             logger.decision(
                 path="result", server="fs", tool="read", decision="allow",
                 reason_id="redacted:aws-access-key", call_id="c1",
-                content="key [REDACTED:aws-access-key] end",
+                content="key [REDACTED-IN-TRANSIT:aws-access-key] end",
             )
             logger.decision(
                 path="request", server="shell", tool="exec", decision="deny",
@@ -690,7 +698,7 @@ class TestQueryAndReplay:
         assert "shell/exec" in text
         assert "deny" in text
         assert "/tmp/replay-arg" in text  # recorded args rendered
-        assert "[REDACTED:aws-access-key]" in text  # redacted content rendered
+        assert "[REDACTED-IN-TRANSIT:aws-access-key]" in text  # redacted content rendered
 
     # R11 scenario: replay a metadata-only session
     def test_replay_metadata_session_renders_without_payloads(self, tmp_path):

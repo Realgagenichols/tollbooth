@@ -156,7 +156,7 @@ audit_log: {audit_path}
         leaked = await session.call_tool("echo_leak", {})
         assert leaked.isError is False
         assert "AKIAIOSFODNN7EXAMPLE" not in leaked.content[0].text
-        assert "[REDACTED:aws-access-key]" in leaked.content[0].text
+        assert "[REDACTED-IN-TRANSIT:aws-access-key]" in leaked.content[0].text
 
         # M2 acceptance: PAN in request args blocked before reaching upstream
         blocked = await session.call_tool("echo_echo", {"text": "card 4111111111111111"})
@@ -215,7 +215,7 @@ async def test_full_stack_dlp_redaction_and_blocking(tmp_path):
         )
 
     assert redacted.isError is False
-    assert redacted.content[0].text == "aws_key=[REDACTED:aws-access-key] in /app/.env"
+    assert redacted.content[0].text == "aws_key=[REDACTED-IN-TRANSIT:aws-access-key] in /app/.env"
     assert blocked.isError is True
     assert "pan" in blocked.content[0].text
     # The blocked call never reached the upstream (egress stopped at the gate).
@@ -262,7 +262,7 @@ async def test_concurrent_calls_no_redaction_bleed(tmp_path):
                 tg.start_soon(call, n)
 
     for n in range(20):
-        expected = f"file {n}: ssn [REDACTED:ssn]" if n % 2 == 0 else f"file {n}: clean"
+        expected = f"file {n}: ssn [REDACTED-IN-TRANSIT:ssn]" if n % 2 == 0 else f"file {n}: clean"
         assert results[n] == expected
 
 
@@ -286,7 +286,7 @@ async def test_m3_audit_trail_end_to_end(tmp_path):
     """R8+R9+R10+R11: one session — chain verifies, query filters, replay
     renders payloads, and raw secrets never reach the log."""
     from tollbooth.audit import query_events, replay_session, verify_chain
-    from tollbooth.main import _config_digest
+    from tollbooth.config import config_digest
 
     config_path = tmp_path / "tollbooth.yaml"
     config_path.write_text(M3_CONFIG, encoding="utf-8")
@@ -305,13 +305,13 @@ async def test_m3_audit_trail_end_to_end(tmp_path):
         gateway.upstreams = {"fs": leaky}
         logger = gateway.pipeline.audit
         logger.session_start(
-            gateway_version="test", config_digest=_config_digest(config)
+            gateway_version="test", config_digest=config_digest(config)
         )
         async with create_connected_server_and_client_session(gateway.server) as client:
             redacted = await client.call_tool("fs_read_file", {"path": "/project/a"})
             denied = await client.call_tool("fs_write_file", {"path": "/etc/passwd"})
 
-    assert "[REDACTED:aws-access-key]" in redacted.content[0].text
+    assert "[REDACTED-IN-TRANSIT:aws-access-key]" in redacted.content[0].text
     assert denied.isError is True
 
     # R8: the whole session chains and verifies
@@ -335,7 +335,7 @@ async def test_m3_audit_trail_end_to_end(tmp_path):
     timeline = replay_session(log_path, session)
     assert "fs/read_file" in timeline
     assert "/project/a" in timeline  # recorded args rendered (full mode)
-    assert "[REDACTED:aws-access-key]" in timeline
+    assert "[REDACTED-IN-TRANSIT:aws-access-key]" in timeline
     assert "no-writes" in timeline
     assert "AKIAIOSFODNN7EXAMPLE" not in timeline
 
@@ -399,10 +399,13 @@ def test_hook_subprocess_end_to_end(tmp_path):
     assert allowed.stdout.strip() == ""  # defer: no decision emitted
 
     events = [json.loads(x) for x in audit_path.read_text(encoding="utf-8").splitlines()]
-    assert [e["decision"] for e in events] == ["deny", "allow"]
+    # D3: the first invocation opens the session, then the two decisions follow.
+    assert [e for e in events if e.get("event") == "session-start"][0]["session"] == "cc-1"
+    decisions = [e for e in events if e.get("event") == "decision"]
+    assert [e["decision"] for e in decisions] == ["deny", "allow"]
     assert all(e["session"] == "cc-1" for e in events)
     verify_result = verify_chain(audit_path)
-    assert verify_result.events == 2
+    assert verify_result.events == 3
 
 
 def _installed_binary() -> str:
@@ -458,19 +461,25 @@ def test_installed_binary_hook_acceptance(tmp_path):
     assert post.returncode == 0, post.stderr
     post_out = json.loads(post.stdout)
     updated = post_out["hookSpecificOutput"]["updatedToolOutput"]
-    assert updated == "aws_key=[REDACTED:aws-access-key] loaded"
+    assert updated == "aws_key=[REDACTED-IN-TRANSIT:aws-access-key] loaded"
     assert secret not in post.stdout
 
     # The secret is absent from the audit log too, and the cross-process chain
-    # (pre + post, two separate binary invocations) verifies end to end.
+    # (session-start + pre + post, across separate binary invocations) verifies
+    # end to end. D3: the first hook invocation opens the session in the trail.
     audit_text = audit_path.read_text(encoding="utf-8")
     assert secret not in audit_text
-    assert verify_chain(audit_path).events == 2
+    starts = [json.loads(x) for x in audit_text.splitlines()
+              if json.loads(x).get("event") == "session-start"]
+    assert len(starts) == 1 and starts[0]["session"] == "cc-acc"
+    assert verify_chain(audit_path).events == 3
 
 
 def test_concurrent_hook_processes_keep_chain_valid(tmp_path):
-    """R15/R8 scenario: N parallel hook processes appending to ONE log —
-    flock-serialized tail re-seed keeps the chain verifiable (Pattern 8)."""
+    """R15/R8 scenario: N parallel hook processes on ONE session appending to
+    ONE log — flock-serialized tail re-seed keeps the chain verifiable
+    (Pattern 8), and D3's session-start dedup is atomic under the same flock:
+    exactly one session-start despite the race, plus one decision each."""
     from concurrent.futures import ThreadPoolExecutor
 
     audit_path = tmp_path / "audit.jsonl"
@@ -478,7 +487,7 @@ def test_concurrent_hook_processes_keep_chain_valid(tmp_path):
 
     def invoke(n):
         payload = {
-            "session_id": f"s{n}", "tool_name": "Bash", "tool_input": {"command": "ls"}
+            "session_id": "s-shared", "tool_name": "Bash", "tool_input": {"command": "ls"}
         }
         return subprocess.run(
             [sys.executable, "-m", "tollbooth.main", "hook", "pre", "-c", str(config_path)],
@@ -491,9 +500,12 @@ def test_concurrent_hook_processes_keep_chain_valid(tmp_path):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(invoke, range(8)))
     assert all(r.returncode == 0 for r in results)
+    events = [json.loads(x) for x in audit_path.read_text(encoding="utf-8").splitlines()]
+    starts = [e for e in events if e.get("event") == "session-start"]
+    assert len(starts) == 1  # one session id, one open — even with 8 racers
     head = verify_chain(audit_path)
-    assert head.events == 8
-    assert head.seq == 7
+    assert head.events == 9  # 1 session-start + 8 decisions
+    assert head.seq == 8
 
 
 # --- N1: streamable HTTP upstream end to end ---------------------------------
@@ -610,7 +622,7 @@ audit_log: {audit_path}
         leaked = await session.call_tool("remote_leak", {})
         assert leaked.isError is False
         assert "AKIAIOSFODNN7EXAMPLE" not in leaked.content[0].text
-        assert "[REDACTED:aws-access-key]" in leaked.content[0].text
+        assert "[REDACTED-IN-TRANSIT:aws-access-key]" in leaked.content[0].text
 
     audit_text = audit_path.read_text(encoding="utf-8")
     assert "AKIAIOSFODNN7EXAMPLE" not in audit_text

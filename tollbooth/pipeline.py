@@ -5,6 +5,7 @@ formalizes these protocols. Fail-closed is enforced HERE, once, so individual
 interceptors never need their own error policy (R4).
 """
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Protocol
@@ -36,6 +37,28 @@ class ResultVerdict:
     decision: Decision
     content: str | None
     message: str
+
+
+@dataclass(frozen=True)
+class TreeVerdict:
+    """Outcome of the structured result path. tree is the redacted structure, or
+    None when the result is withheld (a numeric leaf or dict key would need
+    redaction and can't carry a marker without corrupting shape/type)."""
+
+    decision: Decision
+    tree: object | None
+    message: str
+
+
+class _ResultWithheld(Exception):
+    """Internal: the result chain decided to withhold. Raised where the deciding
+    interceptor's name is known and caught by whichever method owns the audit
+    event, so a structured result decides and records in ONE place (D1)."""
+
+    def __init__(self, reason_id: str, message: str):
+        super().__init__(reason_id)
+        self.reason_id = reason_id
+        self.message = message
 
 
 @dataclass(frozen=True)
@@ -193,7 +216,15 @@ class Pipeline:
             message=f"tollbooth: {call.server}/{call.tool} allowed.",
         )
 
-    def process_result(self, call: ToolCall, content: str) -> ResultVerdict:
+    def _run_result_chain(
+        self, call: ToolCall, content: str
+    ) -> tuple[str, list[str], list[str]]:
+        """Run the result interceptors over ONE string. Returns
+        (content, transformed_reason_ids, skipped_stages). Raises _ResultWithheld
+        for an intentional block or a fail-closed stage error — with the message
+        the deciding interceptor's name is only in scope HERE. Does NOT audit:
+        the caller owns the event so a whole structured result records once (D1).
+        """
         skipped: list[str] = []
         transformed: list[str] = []  # reason ids for content edits (e.g. redactions)
         for interceptor in self.result_interceptors:
@@ -203,31 +234,33 @@ class Pipeline:
                 transformed.extend(r for r in edit.reason_ids if r not in transformed)
             except BlockResult as block:
                 # Intentional verdict — honored regardless of fail_open.
-                self._audit("result", call, Decision.DENY, block.reason_id)
-                return ResultVerdict(
-                    decision=Decision.DENY,
-                    content=None,
-                    message=(
-                        f"tollbooth: result of {call.server}/{call.tool} blocked by "
-                        f"security check {interceptor.name!r} ({block.reason_id})."
-                    ),
-                )
+                raise _ResultWithheld(
+                    block.reason_id,
+                    f"tollbooth: result of {call.server}/{call.tool} blocked by "
+                    f"security check {interceptor.name!r} ({block.reason_id}).",
+                ) from block
+            except _ResultWithheld:
+                raise
             except Exception as exc:
                 if self._on_failure(interceptor.name, call, exc):
                     skipped.append(interceptor.name)
                     continue
-                self._audit(
-                    "result", call, Decision.DENY, f"interceptor-failure:{interceptor.name}"
-                )
-                return ResultVerdict(
-                    decision=Decision.DENY,
-                    content=None,
-                    message=(
-                        f"tollbooth: result of {call.server}/{call.tool} withheld — "
-                        f"security check {interceptor.name!r} failed and the gateway "
-                        "is fail-closed."
-                    ),
-                )
+                raise _ResultWithheld(
+                    f"interceptor-failure:{interceptor.name}",
+                    f"tollbooth: result of {call.server}/{call.tool} withheld — "
+                    f"security check {interceptor.name!r} failed and the gateway "
+                    "is fail-closed.",
+                ) from exc
+        return content, transformed, skipped
+
+    def process_result(self, call: ToolCall, content: str) -> ResultVerdict:
+        try:
+            content, transformed, skipped = self._run_result_chain(call, content)
+        except _ResultWithheld as withheld:
+            self._audit("result", call, Decision.DENY, withheld.reason_id)
+            return ResultVerdict(
+                decision=Decision.DENY, content=None, message=withheld.message
+            )
         # Clean pass-throughs are not audited (log volume); fail-open skips and
         # content edits are — an auditor must see skipped checks and redactions.
         # Full mode (R10) audits clean passes too: replay needs every result,
@@ -246,3 +279,86 @@ class Pipeline:
         if clean and self.audit is not None and self.audit.records_content:
             self._audit("result", call, Decision.ALLOW, None, content=content)
         return ResultVerdict(decision=Decision.ALLOW, content=content, message="ok")
+
+    def process_result_tree(self, call: ToolCall, tree: object) -> TreeVerdict:
+        """Run the result path over a structured result (structuredContent, a
+        hook tool_response), preserving shape and types. THE single walker that
+        both the gateway and hook adapter share (D1): it decides AND records in
+        one place, so a withheld result can never be logged as an allow.
+
+        Leaves are scanned RAW, never as serialized JSON — an escaping layer
+        (\\t -> backslash-t) defeats patterns written for raw text. String leaves
+        redact in place; a numeric leaf or dict KEY that would need redaction
+        withholds the whole result, because rewriting digits or renaming a key
+        hands the client a corrupted response it would treat as correct (R4/R7).
+        """
+        reasons: list[str] = []  # accumulated redaction reason ids, chain order
+        skips: list[str] = []  # accumulated fail-open skips
+
+        def note(transformed: list[str], skipped: list[str]) -> None:
+            for r in transformed:
+                if r not in reasons:
+                    reasons.append(r)
+            for s in skipped:
+                if s not in skips:
+                    skips.append(s)
+
+        def unredactable(where: str, ids: list[str]) -> _ResultWithheld:
+            # Log names the location kind + pattern ids, NEVER the value (S1).
+            log.error(
+                "%s in structured result of %s/%s needs redaction", where, call.server, call.tool
+            )
+            return _ResultWithheld(
+                f"withheld:{','.join(ids) or where}",
+                f"tollbooth: result of {call.server}/{call.tool} withheld — "
+                "sensitive data in structured content could not be redacted.",
+            )
+
+        def walk(node: object) -> object:
+            if isinstance(node, bool) or node is None:
+                return node  # not scannable; bool must not be treated as int
+            if isinstance(node, str):
+                content, transformed, skipped = self._run_result_chain(call, node)
+                note(transformed, skipped)
+                return content
+            if isinstance(node, int | float):
+                text = str(node)
+                content, transformed, skipped = self._run_result_chain(call, text)
+                note([], skipped)
+                if content != text:
+                    raise unredactable("numeric leaf", transformed)
+                return node
+            if isinstance(node, dict):
+                scanned: dict = {}
+                for key, value in node.items():
+                    if isinstance(key, str):
+                        kcontent, _ktransformed, kskipped = self._run_result_chain(call, key)
+                        note([], kskipped)
+                        if kcontent != key:
+                            raise unredactable("dict key", _ktransformed)
+                    scanned[key] = walk(value)
+                return scanned
+            if isinstance(node, list | tuple):
+                return [walk(v) for v in node]
+            return node
+
+        try:
+            new_tree = walk(tree)
+        except _ResultWithheld as withheld:
+            self._audit("result", call, Decision.DENY, withheld.reason_id)
+            return TreeVerdict(decision=Decision.DENY, tree=None, message=withheld.message)
+        # One audit event for the whole structured result — the walk decided
+        # once, so it records once. Content (full mode only) is the redacted tree.
+        dumped = json.dumps(new_tree, ensure_ascii=False, default=str)
+        if skips:
+            self._audit(
+                "result", call, Decision.ALLOW, f"fail-open:{','.join(skips)}", content=dumped
+            )
+        if reasons:
+            self._audit(
+                "result", call, Decision.ALLOW, f"redacted:{','.join(reasons)}", content=dumped
+            )
+        clean = not skips and not reasons
+        if clean and self.audit is not None and self.audit.records_content:
+            self._audit("result", call, Decision.ALLOW, None, content=dumped)
+        return TreeVerdict(decision=Decision.ALLOW, tree=new_tree, message="ok")

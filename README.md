@@ -45,8 +45,8 @@ $ tollbooth hook pre  < aws-key-to-github.json   # agent leaks an AWS key into a
 
 $ tollbooth hook post < result-with-creds.json   # a tool result comes back carrying creds
   ✏️  updatedToolOutput:
-        aws_access_key_id = [REDACTED:aws-access-key]
-        [REDACTED:aws-secret-key]
+        aws_access_key_id = [REDACTED-IN-TRANSIT:aws-access-key]
+        aws_secret_access_key = [REDACTED-IN-TRANSIT:aws-secret-key]
 
 $ tollbooth hook pre  < safe-ls.json             # a safe call — no output, defers to Claude
   (silence)
@@ -66,7 +66,7 @@ $ tollbooth audit verify --log demo/demo-audit.jsonl
 | Agent coerced into `curl … \| sh`, `rm -rf`, etc. | **Policy engine** — regex/field rules deny the call before it reaches the upstream |
 | Path traversal / writes escaping the project (`/etc/passwd`) | **`not_prefix` / `prefix` matchers** on argument fields |
 | Secret or PAN in a tool **argument** leaving for an upstream | **DLP egress block** — the call is stopped, pattern id logged, value never |
-| Credential in a tool **result** entering model context | **DLP redaction** — `[REDACTED:pattern-id]` in place, rest intact |
+| Credential in a tool **result** entering model context | **DLP redaction** — `[REDACTED-IN-TRANSIT:pattern-id]` in place, rest intact |
 | Prompt injection in returned tool output | **Reference detector plugin** — `block` or `annotate` (see [limitations](#limitations)) |
 | Audit log edited, truncated, or reordered to hide activity | **Hash-chained JSONL** (HMAC-keyed) — `audit verify` names the break |
 | "Just turn the control off so the agent works" pressure | **Direction-aware defaults** keep agents usable; **fail-closed** on any internal error |
@@ -183,7 +183,7 @@ Rules are evaluated top-down; the first match decides. `require-approval` blocks
 
 ## DLP
 
-Enabled by default (`dlp.enabled: true`). Direction-aware: a detection in a tool call's **arguments blocks the call** (egress is the exfil path); a detection in a **result is redacted** in place as `[REDACTED:{pattern-id}]` so the agent keeps working. Overlapping detections resolve to the most specific match. Dict keys and numeric values that would need redaction withhold the whole result instead — nothing sensitive passes because it arrived in an awkward shape.
+Enabled by default (`dlp.enabled: true`). Direction-aware: a detection in a tool call's **arguments blocks the call** (egress is the exfil path); a detection in a **result is redacted** in place as `[REDACTED-IN-TRANSIT:{pattern-id}]` so the agent keeps working. Overlapping detections resolve to the most specific match. Dict keys and numeric values that would need redaction withhold the whole result instead — nothing sensitive passes because it arrived in an awkward shape.
 
 | Pattern id | Detects |
 |---|---|

@@ -24,7 +24,14 @@ from typing import Any, TextIO
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from tollbooth.audit import AuditLogger, audit_key_from_env
-from tollbooth.config import VIRTUAL_SERVER, GatewayConfig, _gateway_command, load_config
+from tollbooth.config import (
+    VIRTUAL_SERVER,
+    GatewayConfig,
+    _gateway_command,
+    config_digest,
+    gateway_version,
+    load_config,
+)
 from tollbooth.pipeline import Pipeline, ToolCall
 from tollbooth.plugins import build_interceptors
 from tollbooth.policy import Decision
@@ -115,74 +122,21 @@ def handle_pre(event: PreToolUseEvent, pipeline: Pipeline) -> dict | None:
     )
 
 
-class _Withheld(Exception):
-    def __init__(self, message: str):
-        super().__init__(message)
-        self.message = message
-
-
-def _scan_tree(node: Any, scan, refuse) -> Any:
-    """Scan every leaf of a tool_response, preserving structure. Mirrors the
-    gateway's structuredContent walk (proxy._scan_structured): raw string
-    leaves are scanned/redacted in place (Pattern 12 — never a serialized
-    blob); numeric leaves and dict keys are scanned via their string form and
-    REFUSED (result withheld) when they'd need redaction — rewriting a number
-    or renaming a key would corrupt the response shape (R4).
-
-    scan(text) returns possibly-transformed text (raising on block);
-    refuse(kind) raises to withhold the whole result.
-    """
-    if isinstance(node, str):
-        return scan(node)
-    if isinstance(node, int | float):
-        if scan(str(node)) != str(node):
-            refuse("numeric leaf")
-        return node
-    if isinstance(node, list):
-        return [_scan_tree(item, scan, refuse) for item in node]
-    if isinstance(node, dict):
-        scanned: dict = {}
-        for key, value in node.items():
-            if isinstance(key, str) and scan(key) != key:
-                refuse("dict key")
-            scanned[key] = _scan_tree(value, scan, refuse)
-        return scanned
-    return node
-
-
 def handle_post(event: PostToolUseEvent, pipeline: Pipeline) -> dict | None:
     """Result path. Redactions come back via updatedToolOutput; a blocked
-    result replaces the output entirely with the withholding message."""
+    result replaces the output entirely with the withholding message. The whole
+    tool_response is one structured result — the SAME pipeline walker the gateway
+    uses scans it, decides, and records in one place (D1)."""
     server, tool = resolve_tool(event.tool_name)
     call = ToolCall(server=server, tool=tool, args=event.tool_input, call_id=uuid.uuid4().hex)
-    changed = False
-
-    def scan(text: str) -> str:
-        nonlocal changed
-        verdict = pipeline.process_result(call, text)
-        if verdict.decision is not Decision.ALLOW:
-            raise _Withheld(verdict.message)
-        if verdict.content != text:
-            changed = True
-        return verdict.content
-
-    def refuse(kind: str) -> None:
-        # Log names the location kind only — never the value (Pattern 11).
-        log.error(
-            "%s in tool_response of %s/%s needs redaction", kind, call.server, call.tool
-        )
-        raise _Withheld(
-            f"tollbooth: result of {call.server}/{call.tool} withheld — "
-            "sensitive data in structured content could not be redacted."
-        )
-
-    try:
-        updated = _scan_tree(event.tool_response, scan, refuse)
-    except _Withheld as withheld:
-        return _hook_output(kind="post", fields={"updatedToolOutput": withheld.message})
-    if not changed:
-        return None
-    return _hook_output(kind="post", fields={"updatedToolOutput": updated})
+    verdict = pipeline.process_result_tree(call, event.tool_response)
+    if verdict.decision is not Decision.ALLOW:
+        # Withheld — tree is None. (A None here means DENY only; an ALLOW with a
+        # None tree is a legitimately empty response and must defer, not withhold.)
+        return _hook_output(kind="post", fields={"updatedToolOutput": verdict.message})
+    if verdict.tree == event.tool_response:
+        return None  # nothing redacted — defer, emit no updatedToolOutput
+    return _hook_output(kind="post", fields={"updatedToolOutput": verdict.tree})
 
 
 def _fail_closed_output(kind: str, exc: Exception) -> dict:
@@ -256,6 +210,16 @@ def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:
         event = parse_event(stdin.read(), kind)
         with ExitStack() as stack:
             pipeline = _build_pipeline(config, event, stack)
+            # D3: open the session in the trail on the first hook invocation of
+            # this client session — otherwise the hook surface (Claude's own
+            # Bash/Read/Write, the larger one) records no config_digest and a
+            # swapped policy is invisible for it. Idempotent per session id; a
+            # missing session id can't be correlated, so there's nothing to open.
+            if event.session_id and pipeline.audit is not None:
+                pipeline.audit.ensure_session_start(
+                    gateway_version=gateway_version(),
+                    config_digest=config_digest(config),
+                )
             handler = handle_pre if kind == "pre" else handle_post
             output = handler(event, pipeline)
     except Exception as exc:

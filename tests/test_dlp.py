@@ -76,9 +76,10 @@ class TestPatternLibrary:
         [
             ("aws-access-key", f"export KEY={AWS_KEY} # creds", AWS_KEY),
             (
+                # D5: span covers the VALUE only, not the `key = ` prefix.
                 "aws-secret-key",
                 "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-                "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
             ),
             (
                 "github-token",
@@ -96,12 +97,13 @@ class TestPatternLibrary:
             (
                 "api-key-assignment",
                 "api_key=sk_live_abcdef123456789012345",
-                "api_key=sk_live_abcdef123456789012345",
+                "sk_live_abcdef123456789012345",
             ),
             (
+                # D5: quotes stay outside the value span, so redaction preserves them.
                 "password-assignment",
                 'password: "correct-horse-battery1"',
-                'password: "correct-horse-battery1',
+                "correct-horse-battery1",
             ),
         ],
     )
@@ -228,13 +230,26 @@ class TestDlpResultInterceptor:
     # R7 scenario: result with secret is redacted, rest of the result intact
     def test_secret_redacted_in_place(self):
         edit = self.check(f"export AWS_KEY={AWS_KEY} # deploy creds")
-        assert edit.content == "export AWS_KEY=[REDACTED:aws-access-key] # deploy creds"
+        assert edit.content == "export AWS_KEY=[REDACTED-IN-TRANSIT:aws-access-key] # deploy creds"
         assert edit.reason_ids == ("aws-access-key",)
+
+    # D4: the marker carries provenance — "removed in transit", not "never there"
+    # — so a model can't read it as "already handled / safe".
+    def test_marker_carries_in_transit_provenance(self):
+        from tollbooth.dlp import REDACTED_MARKER, redaction_marker
+
+        assert REDACTED_MARKER == "REDACTED-IN-TRANSIT"
+        assert redaction_marker("aws-access-key") == "[REDACTED-IN-TRANSIT:aws-access-key]"
+        edit = self.check(f"key={AWS_KEY}")
+        assert "REDACTED-IN-TRANSIT" in edit.content
+        assert "[REDACTED:" not in edit.content  # the bare, unsafe marker is gone
 
     def test_multiple_detections_all_redacted(self):
         edit = self.check(f"key {AWS_KEY}, ssn 123-45-6789, card {VISA}.")
         assert edit.content == (
-            "key [REDACTED:aws-access-key], ssn [REDACTED:ssn], card [REDACTED:pan]."
+            "key [REDACTED-IN-TRANSIT:aws-access-key], "
+            "ssn [REDACTED-IN-TRANSIT:ssn], "
+            "card [REDACTED-IN-TRANSIT:pan]."
         )
         assert edit.reason_ids == ("aws-access-key", "pan", "ssn")
 
@@ -242,6 +257,27 @@ class TestDlpResultInterceptor:
         edit = self.check("nothing sensitive here")
         assert edit.content == "nothing sensitive here"
         assert edit.reason_ids == ()
+
+    # D5: value-only redaction keeps the key + delimiter, so redacting a secret
+    # inside a mapping leaves the document parseable and BOTH keys present. The
+    # old whole-match swallow turned `aws_secret_access_key: <v>` into a bare
+    # `[REDACTED:...]` scalar — the mapping lost its key and stopped parsing.
+    def test_redaction_preserves_yaml_syntax(self):
+        import yaml
+
+        secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        doc = f"aws_access_key_id: {AWS_KEY}\naws_secret_access_key: {secret}\n"
+        edit = self.check(doc)
+        assert secret not in edit.content and AWS_KEY not in edit.content
+        parsed = yaml.safe_load(edit.content)  # must not raise
+        # Both keys survive — the mapping structure is intact (the whole point).
+        assert set(parsed) == {"aws_access_key_id", "aws_secret_access_key"}
+
+    def test_redaction_keeps_surrounding_quotes(self):
+        edit = self.check('api_key: "sk_live_abcdef123456789012345"')
+        # Opening and closing quotes survive; only the value is replaced — and a
+        # quoted marker parses back as a plain string, not a flow sequence.
+        assert edit.content == 'api_key: "[REDACTED-IN-TRANSIT:api-key-assignment]"'
 
     # R7 scenario: per-pattern override — block instead of redact
     def test_block_override_raises_block_result(self):

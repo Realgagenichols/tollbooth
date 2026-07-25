@@ -324,7 +324,7 @@ class TestStructuredContent:
         async with create_connected_server_and_client_session(gateway.server) as client:
             result = await client.call_tool("api_fetch", {})
         assert result.isError is False
-        assert result.structuredContent["note"] == "key [REDACTED:aws-access-key]"
+        assert result.structuredContent["note"] == "key [REDACTED-IN-TRANSIT:aws-access-key]"
         assert result.structuredContent["ok"] is True
 
     # R4: a numeric leaf can't carry a redaction marker — result is withheld
@@ -357,8 +357,8 @@ class TestStructuredContent:
         async with create_connected_server_and_client_session(gateway.server) as client:
             result = await client.call_tool("api_fetch", {})
         assert result.isError is False
-        assert result.structuredContent["note"] == "card [REDACTED:pan] ok"
-        assert result.structuredContent["nested"][0]["deep"] == "card [REDACTED:pan] ok"
+        assert result.structuredContent["note"] == "card [REDACTED-IN-TRANSIT:pan] ok"
+        assert result.structuredContent["nested"][0]["deep"] == "card [REDACTED-IN-TRANSIT:pan] ok"
 
     # Section-3 review W2: dict KEYS are scannable surface too. A key that
     # needs redaction withholds the result (renaming would mutate API shape).
@@ -382,7 +382,7 @@ class TestStructuredContent:
         async with create_connected_server_and_client_session(gateway.server) as client:
             result = await client.call_tool("api_fetch", {})
         assert result.isError is False
-        assert result.structuredContent["db"] == "[REDACTED:connection-string]"
+        assert result.structuredContent["db"] == "[REDACTED-IN-TRANSIT:connection-string]"
 
 
 class EmbeddedFake:
@@ -425,7 +425,7 @@ class TestEmbeddedResources:
             result = await client.call_tool("docs_fetch", {})
         assert result.isError is False
         [block] = result.content
-        assert block.resource.text == "key [REDACTED:aws-access-key] end"
+        assert block.resource.text == "key [REDACTED-IN-TRANSIT:aws-access-key] end"
         assert str(block.resource.uri) == "file:///tmp/creds.txt"  # rest intact
 
     # R12 scenario: per-pattern block override withholds the result
@@ -500,5 +500,5 @@ async def test_mixed_text_and_embedded_blocks_both_scanned():
         result = await client.call_tool("docs_fetch", {})
     assert result.isError is False
     text_block, embedded = result.content
-    assert text_block.text == "a [REDACTED:aws-access-key]"
-    assert embedded.resource.text == "b [REDACTED:aws-access-key]"
+    assert text_block.text == "a [REDACTED-IN-TRANSIT:aws-access-key]"
+    assert embedded.resource.text == "b [REDACTED-IN-TRANSIT:aws-access-key]"

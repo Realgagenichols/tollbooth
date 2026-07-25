@@ -21,7 +21,11 @@ from tollbooth.policy import Decision, PolicyResult
 
 @dataclass(frozen=True)
 class Detection:
-    """One finding: which pattern fired and where. The value itself is never stored."""
+    """One finding: which pattern fired and the span to redact. The value itself
+    is never stored. start/end cover the sensitive VALUE only — for a key=value
+    pattern that names a `value` group, the key, delimiter, and quotes are left
+    outside the span so in-place redaction keeps structured text parseable (D5).
+    """
 
     pattern_id: str
     start: int
@@ -97,7 +101,9 @@ PATTERNS: list[Pattern] = [
     # Structured formats with validation/required context — specificity 2.
     Pattern(
         "aws-secret-key",
-        re.compile(r"(?i)(?:aws_secret_access_key|aws_secret)\s*[=:]\s*['\"]?[A-Za-z0-9/+=]{40}"),
+        re.compile(
+            r"(?i)(?:aws_secret_access_key|aws_secret)\s*[=:]\s*['\"]?(?P<value>[A-Za-z0-9/+=]{40})"
+        ),
         2,
     ),
     Pattern("pan", re.compile(_PAN), 2, validator=luhn_check),
@@ -120,7 +126,10 @@ PATTERNS: list[Pattern] = [
     # Generic key=value assignments — specificity 1, suppressed by anything above.
     Pattern(
         "api-key-assignment",
-        re.compile(r"(?i)(?:api[_-]?key|apikey|api[_-]?secret|api[_-]?token)\s*[=:]\s*['\"]?[A-Za-z0-9_-]{20,}"),
+        re.compile(
+            r"(?i)(?:api[_-]?key|apikey|api[_-]?secret|api[_-]?token)\s*[=:]\s*"
+            r"['\"]?(?P<value>[A-Za-z0-9_-]{20,})"
+        ),
         1,
         validator=_assignment_value_is_real,
     ),
@@ -128,13 +137,27 @@ PATTERNS: list[Pattern] = [
         "password-assignment",
         # `pwd:` is shell-output noise (the command, working dirs) — pwd only
         # counts with `=`; password/passwd accept `=` or `:`.
-        re.compile(r"(?i)(?:(?:password|passwd)\s*[=:]|pwd\s*=)\s*['\"]?[^\s'\"]{8,}"),
+        re.compile(r"(?i)(?:(?:password|passwd)\s*[=:]|pwd\s*=)\s*['\"]?(?P<value>[^\s'\"]{8,})"),
         1,
         validator=_assignment_value_is_real,
     ),
 ]
 
 PATTERN_IDS = frozenset(p.id for p in PATTERNS)
+
+# Redaction marker. The "-IN-TRANSIT" suffix is provenance (backlog D4): a bare
+# `[REDACTED:x]` reads to a language model as "already handled / safe", so it
+# will describe a file still holding the plaintext value as safe to read —
+# observed as an escalating, unsafe confabulation. Naming that the value was
+# removed *in transit* by the gateway (never present-and-cleaned) distinguishes
+# "removed here" from "never there" and heads off that failure.
+REDACTED_MARKER = "REDACTED-IN-TRANSIT"
+
+
+def redaction_marker(pattern_id: str) -> str:
+    """The in-place replacement for a redacted span. One construction site so
+    the marker text and provenance stay consistent everywhere (R7)."""
+    return f"[{REDACTED_MARKER}:{pattern_id}]"
 
 
 def scan(text: str, patterns: list[Pattern] | None = None) -> list[Detection]:
@@ -147,19 +170,32 @@ def scan(text: str, patterns: list[Pattern] | None = None) -> list[Detection]:
     """
     if patterns is None:
         patterns = PATTERNS
-    candidates: list[tuple[int, int, int, str]] = []
+    # (specificity, match_start, match_end, redact_start, redact_end, pattern_id).
+    # Overlap suppression runs on the MATCH span; redaction on the (possibly
+    # narrower) value span — so a key=value pattern redacts the value only (D5)
+    # yet still claims its whole match against overlapping generic patterns.
+    candidates: list[tuple[int, int, int, int, int, str]] = []
     for pattern in patterns:
+        has_value = "value" in pattern.regex.groupindex
         for match in pattern.regex.finditer(text):
             if pattern.validator is not None and not pattern.validator(match.group()):
                 continue
-            candidates.append((pattern.specificity, match.start(), match.end(), pattern.id))
+            if has_value and match.group("value") is not None:
+                rstart, rend = match.start("value"), match.end("value")
+            else:
+                rstart, rend = match.start(), match.end()
+            candidates.append(
+                (pattern.specificity, match.start(), match.end(), rstart, rend, pattern.id)
+            )
     # Most specific first; ties broken by longer match, then position.
     candidates.sort(key=lambda c: (-c[0], -(c[2] - c[1]), c[1]))
     accepted: list[Detection] = []
-    for _, start, end, pattern_id in candidates:
-        if any(d.start < end and start < d.end for d in accepted):
+    claimed: list[tuple[int, int]] = []  # match spans already accepted
+    for _, mstart, mend, rstart, rend, pattern_id in candidates:
+        if any(cs < mend and mstart < ce for cs, ce in claimed):
             continue
-        accepted.append(Detection(pattern_id, start, end))
+        claimed.append((mstart, mend))
+        accepted.append(Detection(pattern_id, rstart, rend))
     accepted.sort(key=lambda d: d.start)
     return accepted
 
@@ -264,7 +300,8 @@ class DlpResultInterceptor:
         redactions = [d for d in detections if self._action(d.pattern_id) == "redact"]
         # Right-to-left so earlier spans stay valid as the text shrinks/grows.
         for det in reversed(redactions):
-            content = f"{content[: det.start]}[REDACTED:{det.pattern_id}]{content[det.end :]}"
+            marker = redaction_marker(det.pattern_id)
+            content = f"{content[: det.start]}{marker}{content[det.end :]}"
         return ResultEdit(
             content=content,
             reason_ids=tuple(sorted({d.pattern_id for d in redactions})),

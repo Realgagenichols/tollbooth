@@ -24,14 +24,6 @@ class GatewayError(Exception):
     """Gateway-level configuration/runtime failure; message is user-facing."""
 
 
-class _ResultWithheld(Exception):
-    """Internal: a structured-content leaf was blocked; message is user-facing."""
-
-    def __init__(self, message: str):
-        super().__init__(message)
-        self.message = message
-
-
 def _error_result(message: str) -> types.CallToolResult:
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=message)], isError=True
@@ -158,68 +150,13 @@ class Gateway:
                 processed.append(block)
         structured = result.structuredContent
         if structured is not None:
-            try:
-                structured = self._scan_structured(call, structured)
-            except _ResultWithheld as withheld:
-                return _error_result(withheld.message)
+            # One walker in the pipeline decides AND records for the whole tree
+            # (D1) — the proxy no longer post-processes the pipeline's answer.
+            verdict = self.pipeline.process_result_tree(call, structured)
+            if verdict.decision is not Decision.ALLOW or verdict.tree is None:
+                return _error_result(verdict.message)
+            structured = verdict.tree
         return result.model_copy(update={"content": processed, "structuredContent": structured})
-
-    def _scan_structured(self, call: ToolCall, value: object) -> object:
-        """Run the result pipeline over each leaf of structuredContent (R7).
-
-        Leaves are scanned RAW, never as serialized JSON: an escaping layer
-        between detector and payload (\\t -> backslash-t) defeats patterns
-        written for raw text (section-3 review lesson). Non-bool numeric
-        leaves are scanned via str(); one that would need redaction can't
-        carry a marker, so the whole result is withheld (R4).
-        """
-        if isinstance(value, bool) or value is None:
-            return value
-        if isinstance(value, str):
-            verdict = self.pipeline.process_result(call, value)
-            if verdict.decision is not Decision.ALLOW or verdict.content is None:
-                raise _ResultWithheld(verdict.message)
-            return verdict.content
-        if isinstance(value, int | float):
-            text = str(value)
-            verdict = self.pipeline.process_result(call, text)
-            if verdict.decision is not Decision.ALLOW or verdict.content is None:
-                raise _ResultWithheld(verdict.message)
-            if verdict.content != text:
-                log.error(
-                    "numeric leaf in structuredContent of %s/%s needs redaction",
-                    call.server,
-                    call.tool,
-                )
-                raise _ResultWithheld(
-                    f"tollbooth: result of {call.server}/{call.tool} withheld — "
-                    "sensitive data in structured content could not be redacted."
-                )
-            return value
-        if isinstance(value, dict):
-            scanned: dict = {}
-            for key, item in value.items():
-                if isinstance(key, str):
-                    verdict = self.pipeline.process_result(call, key)
-                    if verdict.decision is not Decision.ALLOW or verdict.content is None:
-                        raise _ResultWithheld(verdict.message)
-                    if verdict.content != key:
-                        # Renaming keys would mutate the API shape — a key that
-                        # needs redaction withholds the result instead (R4).
-                        log.error(
-                            "dict key in structuredContent of %s/%s needs redaction",
-                            call.server,
-                            call.tool,
-                        )
-                        raise _ResultWithheld(
-                            f"tollbooth: result of {call.server}/{call.tool} withheld — "
-                            "sensitive data in structured content could not be redacted."
-                        )
-                scanned[key] = self._scan_structured(call, item)
-            return scanned
-        if isinstance(value, list):
-            return [self._scan_structured(call, v) for v in value]
-        return value
 
     # -- MCP server ----------------------------------------------------------
 

@@ -154,6 +154,81 @@ class TestResultPath:
         assert "private-key-pem" in verdict.message
 
 
+class TestResultTree:
+    """D1: process_result_tree is the ONE walker the gateway and hook share —
+    it decides AND records, so a withheld structured result can never be logged
+    as an allow. These assert the AUDIT record, which the client-facing tests
+    (test_proxy/test_hook) don't reach."""
+
+    def _pipeline_with_audit(self, **kw):
+        import io
+
+        from tollbooth.audit import AuditLogger
+        from tollbooth.dlp import DlpResultInterceptor
+
+        stream = io.StringIO()
+        pipeline = Pipeline(
+            result_interceptors=[DlpResultInterceptor(**kw.pop("dlp", {}))],
+            audit=AuditLogger(stream),
+            **kw,
+        )
+        return pipeline, stream
+
+    def _events(self, stream):
+        import json
+
+        return [json.loads(x) for x in stream.getvalue().splitlines()]
+
+    def test_string_leaves_redacted_and_shape_preserved(self):
+        pipeline, stream = self._pipeline_with_audit()
+        tree = {"note": "key AKIAIOSFODNN7EXAMPLE", "ok": True, "items": [1, 2]}
+        verdict = pipeline.process_result_tree(CALL, tree)
+        assert verdict.decision is Decision.ALLOW
+        assert verdict.tree["note"] == "key [REDACTED-IN-TRANSIT:aws-access-key]"
+        assert verdict.tree["ok"] is True and verdict.tree["items"] == [1, 2]
+        # One audit event for the whole tree, naming the redaction.
+        [event] = self._events(stream)
+        assert event["decision"] == "allow"
+        assert event["reason_id"] == "redacted:aws-access-key"
+
+    def test_clean_tree_emits_no_audit(self):
+        pipeline, stream = self._pipeline_with_audit()
+        verdict = pipeline.process_result_tree(CALL, {"a": "fine", "n": 3, "b": False})
+        assert verdict.decision is Decision.ALLOW
+        assert self._events(stream) == []  # clean pass, metadata mode → silent
+
+    # THE D1 regression: a numeric leaf that can't carry a marker withholds the
+    # result — and the log must say DENY, never allow/redacted.
+    def test_unredactable_numeric_leaf_audits_as_deny(self):
+        pipeline, stream = self._pipeline_with_audit()
+        verdict = pipeline.process_result_tree(CALL, {"card": 4111111111111111})
+        assert verdict.decision is Decision.DENY
+        assert verdict.tree is None
+        assert "withheld" in verdict.message
+        [event] = self._events(stream)
+        assert event["decision"] == "deny"  # NOT "allow"
+        assert not event["reason_id"].startswith("redacted:")  # NOT redacted:pan
+        # No second, disagreeing event — one place decided, one place recorded.
+        assert len(self._events(stream)) == 1
+
+    def test_unredactable_dict_key_audits_as_deny(self):
+        pipeline, stream = self._pipeline_with_audit()
+        verdict = pipeline.process_result_tree(CALL, {"AKIAIOSFODNN7EXAMPLE": "balance"})
+        assert verdict.decision is Decision.DENY
+        [event] = self._events(stream)
+        assert event["decision"] == "deny"
+        # The secret that triggered the withhold never reaches the log (S1).
+        assert "AKIAIOSFODNN7EXAMPLE" not in stream.getvalue()
+
+    def test_block_override_on_tree_leaf_audits_as_deny(self):
+        pipeline, stream = self._pipeline_with_audit(dlp={"overrides": {"pan": "block"}})
+        verdict = pipeline.process_result_tree(CALL, {"note": "card 4111111111111111"})
+        assert verdict.decision is Decision.DENY
+        [event] = self._events(stream)
+        assert event["decision"] == "deny"
+        assert event["reason_id"] == "pan"
+
+
 class TestDlpInPipeline:
     """R7 interceptors running on the real pipeline (R4 interactions)."""
 
@@ -207,7 +282,7 @@ class TestDlpInPipeline:
             )
             result_verdict = pipeline.process_result(CALL, f"found {sentinel} in env")
         assert request_verdict.decision is Decision.DENY
-        assert result_verdict.content == "found [REDACTED:aws-access-key] in env"
+        assert result_verdict.content == "found [REDACTED-IN-TRANSIT:aws-access-key] in env"
         for surface in (
             request_verdict.message,
             result_verdict.message,

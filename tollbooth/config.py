@@ -1,10 +1,12 @@
 """Gateway configuration: load + validate tollbooth.yaml, emit client config."""
 
+import hashlib
 import json
 import re
 import shutil
 import sys
 from collections.abc import Mapping
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -421,6 +423,28 @@ def render_starter_yaml(config: GatewayConfig) -> str:
         "# Add deny/require-approval rules under policy.rules to tighten.\n"
         f"{body}"
     )
+
+
+def gateway_version() -> str:
+    """Version of the running gateway, for the audit session-start event (R9).
+
+    The DISTRIBUTION is `mcp-tollbooth` (the short name was taken on PyPI); the
+    import package is `tollbooth`. `importlib.metadata` keys off the distribution
+    name — querying `tollbooth` here raised PackageNotFoundError, so every
+    session-start recorded "unknown" (backlog D2). Shared by the gateway
+    (`main`) and hook (`hook`) paths.
+    """
+    try:
+        return version("mcp-tollbooth")
+    except PackageNotFoundError:  # running from a source tree without install
+        return "unknown"
+
+
+def config_digest(config: GatewayConfig) -> str:
+    """SHA-256 over the canonical config dump: proves WHICH config was in
+    force (R9) without recording contents — env blocks carry secrets."""
+    canonical = json.dumps(config.model_dump(mode="json"), sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _gateway_command() -> str:

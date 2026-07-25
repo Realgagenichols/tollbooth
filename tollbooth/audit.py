@@ -13,6 +13,7 @@ import json
 import os
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -335,9 +336,14 @@ class AuditLogger:
             self._seq = last_seq + 1
             self._prev = _line_digest(last_line, self._key)
 
-    def _emit(self, fields: dict) -> None:
+    def _emit(self, fields: dict, *, only_if: Callable[[], bool] | None = None) -> None:
+        # only_if (used by ensure_session_start) is evaluated under the write
+        # lock — and, in file-aware mode, under the flock and AFTER re-seed — so
+        # a check-then-write stays atomic against concurrent hook processes.
         with self._lock:
             if self._path is None:
+                if only_if is not None and not only_if():
+                    return
                 self._write_event(fields)
                 return
             import fcntl  # POSIX-only; deferred so import of this module isn't
@@ -349,6 +355,8 @@ class AuditLogger:
                     # Another writer appended (or this is our first write):
                     # cached seq/prev are stale — re-seed from the tail (R8).
                     self._reseed_from_tail()
+                if only_if is not None and not only_if():
+                    return
                 self._write_event(fields)
                 self._offset = os.fstat(fd).st_size
             finally:
@@ -363,6 +371,48 @@ class AuditLogger:
                 "gateway_version": gateway_version,
                 "config_digest": config_digest,
             }
+        )
+
+    def _session_started(self) -> bool:
+        """True if this session id already has a session-start in the log.
+
+        File-aware mode only; called under the write lock+flock so concurrent
+        hook processes serialize on the check and exactly one wins the write."""
+        if self._path is None:
+            return False
+        try:
+            text = self._path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return False
+        for line in _split_lines(text):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue  # verify_chain is the integrity backstop, not this scan
+            if (
+                isinstance(event, dict)
+                and event.get("event") == "session-start"
+                and event.get("session") == self.session_id
+            ):
+                return True
+        return False
+
+    def ensure_session_start(self, *, gateway_version: str, config_digest: str) -> None:
+        """Emit session-start once per session id (R15 hook path).
+
+        The gateway generates a fresh session id per run and calls
+        session_start() directly. The hook adapter instead runs as N short-lived
+        processes that share one client session id and one log (backlog D3:
+        Bash/Read/Write traffic recorded no config_digest at all). Idempotent:
+        writes only if this session has no session-start yet — the check runs
+        inside the same flock as the write, so parallel hooks emit exactly one."""
+        self._emit(
+            {
+                "event": "session-start",
+                "gateway_version": gateway_version,
+                "config_digest": config_digest,
+            },
+            only_if=lambda: not self._session_started(),
         )
 
     @property

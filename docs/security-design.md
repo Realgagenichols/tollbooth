@@ -40,7 +40,7 @@ The naive designs both fail:
 - **Block everything** (deny any call or result touching a secret) makes the agent unusable on a real codebase — which leads users to disable the control entirely. A control that gets turned off protects nothing.
 - **Redact everything**, including outbound arguments, silently corrupts the calls the agent is trying to make, and — worse — *hides the exfiltration attempt* instead of stopping it.
 
-So tollbooth is direction-aware. A secret in a **request argument** is the exfil path: the call is **blocked** outright (the flagged value is never forwarded, and never echoed in the error). A secret in a **result** is **redacted in place** as `[REDACTED:{pattern-id}]`, so the agent keeps working — it just never sees the raw credential.
+So tollbooth is direction-aware. A secret in a **request argument** is the exfil path: the call is **blocked** outright (the flagged value is never forwarded, and never echoed in the error). A secret in a **result** is **redacted in place** as `[REDACTED-IN-TRANSIT:{pattern-id}]`, so the agent keeps working — it just never sees the raw credential.
 
 This keeps the control *on* because it keeps the agent *useful*, which is the only way a control survives contact with daily work.
 
