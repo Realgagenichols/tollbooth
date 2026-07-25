@@ -37,3 +37,6 @@ tollbooth-audit.jsonl
 # Generated demo artifacts (regenerate with `vhs demo/demo.tape`)
 demo/demo-audit.jsonl
 assets/demo.webm
+
+# Presentation decks — not project content, keep them out of the repo
+*.pptx

@@ -1,0 +1,26 @@
+name: CI
+
+# Always-on gate: runs the linter and full test suite on every push to main and
+# every PR targeting main, so a change can't land on main red. Release publishing
+# lives in release.yml (tag-triggered), which re-runs the tests before it builds.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v8.2.0
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Run tests
+        run: uv run pytest -q
