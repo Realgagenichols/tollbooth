@@ -30,6 +30,11 @@ OBSERVED_OUTCOMES = ("deny", "require-approval", "redact", "withhold")
 GENESIS = "genesis"
 
 
+# json.loads on a hostile line raises more than JSONDecodeError: ValueError for
+# an integer over 4300 digits, RecursionError for deep nesting. Every reader of
+# a log catches (ValueError, RecursionError) — JSONDecodeError is a ValueError.
+
+
 def _split_lines(text: str) -> list[str]:
     """Frame events on '\\n' ONLY — the writer's framing. str.splitlines()
     also splits on U+2028/U+2029/U+0085, which json.dumps(ensure_ascii=False)
@@ -66,7 +71,7 @@ def tail_state(path: str | Path) -> tuple[int, str] | None:
         # bool is an int subclass — a tampered `"seq": true` must not resume.
         if not isinstance(seq, int) or isinstance(seq, bool):
             raise KeyError("seq")
-    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+    except (ValueError, RecursionError, KeyError, TypeError) as exc:
         # Line number + path only — never the line itself (Pattern 11).
         raise AuditError(
             f"cannot resume audit chain: {path} line {len(lines)} "
@@ -104,7 +109,7 @@ def verify_chain(path: str | Path, key: bytes | None = None) -> ChainHead:
             event = json.loads(line)
             seq = event["seq"]
             claimed_prev = event["prev"]
-        except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        except (ValueError, RecursionError, KeyError, TypeError) as exc:
             raise AuditError(
                 f"audit chain invalid: {path} line {lineno} is not a valid audit event"
             ) from exc
@@ -144,7 +149,7 @@ def _read_events(path: str | Path) -> list[dict]:
             event = json.loads(line)
             if not isinstance(event, dict):
                 raise TypeError("not an object")
-        except (json.JSONDecodeError, TypeError) as exc:
+        except (ValueError, RecursionError, TypeError) as exc:
             raise AuditError(
                 f"audit log invalid: {path} line {lineno} is not a valid audit event"
             ) from exc
@@ -396,7 +401,7 @@ class AuditLogger:
         for line in _split_lines(text):
             try:
                 event = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue  # verify_chain is the integrity backstop, not this scan
             if (
                 isinstance(event, dict)

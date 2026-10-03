@@ -53,7 +53,9 @@ class TreeVerdict:
 def _shape(tree: object) -> str:
     """Canonical form for "did the walk change this tree?": the walker rebuilds
     tuples as lists, which is not an edit, so compare serialized forms."""
-    return json.dumps(tree, ensure_ascii=False, default=str, sort_keys=True)
+    # No sort_keys: the walker preserves key order, and sorting would raise on
+    # a dict mixing int and str keys.
+    return json.dumps(tree, ensure_ascii=False, default=str)
 
 
 class _ResultWithheld(Exception):
@@ -459,4 +461,9 @@ class Pipeline:
         clean = not skips and not reasons
         if clean and record and self.audit is not None and self.audit.records_content:
             self._audit("result", call, Decision.ALLOW, None, content=dumped)
-        return TreeVerdict(decision=Decision.ALLOW, tree=new_tree, message="ok")
+        # Observe mode hands back the caller's exact object — the strongest form
+        # of "unchanged" (the walker rebuilds tuples as lists, harmless but not
+        # literally the input).
+        return TreeVerdict(
+            decision=Decision.ALLOW, tree=tree if self.observe else new_tree, message="ok"
+        )

@@ -934,3 +934,35 @@ class TestObservedEvents:
         # R16: `decision` is what happened; an observed event was forwarded.
         with pytest.raises(ValueError, match="allow"):
             self._observed(AuditLogger(io.StringIO()), decision="deny")
+
+
+class TestPathologicalLines:
+    """A single appended line must never crash a reader with a traceback —
+    json.loads raises ValueError (int > 4300 digits) or RecursionError (deep
+    nesting), neither a JSONDecodeError."""
+
+    LINES = [
+        '{"seq": ' + "1" * 5000 + "}",
+        "[" * 200_000,
+    ]
+
+    @pytest.mark.parametrize("bad", LINES, ids=["huge-int", "deep-nesting"])
+    def test_verify_query_tail_report_all_survive(self, tmp_path, bad):
+        from tollbooth.audit import AuditError, query_events, tail_state, verify_chain
+        from tollbooth.report import read_events_tolerant
+
+        log = tmp_path / "a.jsonl"
+        with open(log, "w", encoding="utf-8") as handle:
+            AuditLogger(handle).decision(
+                path="request", server="s", tool="t", decision="allow", reason_id=None
+            )
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(bad + "\n")
+        with pytest.raises(AuditError, match="line 2"):
+            verify_chain(log)
+        with pytest.raises(AuditError, match="line 2"):
+            query_events(log)
+        with pytest.raises(AuditError, match="line 2"):
+            tail_state(log)
+        events, unparsed = read_events_tolerant(log)
+        assert (len(events), unparsed) == (1, 1)

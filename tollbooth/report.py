@@ -85,7 +85,7 @@ def read_events_tolerant(path: str | Path) -> tuple[list[object], int]:
     for line in _split_lines(text):
         try:
             events.append(json.loads(line))
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):  # see audit._split_lines note
             unparsed += 1
     return events, unparsed
 

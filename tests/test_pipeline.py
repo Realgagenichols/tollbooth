@@ -705,3 +705,12 @@ class TestObserveHardening:
             self._pipeline(io.StringIO(), request_interceptors=[broken]).evaluate_request(CALL)
         assert "fail-closed" not in caplog.text
         assert "observe" in caplog.text
+
+    # Opus re-review INFO-2: the edit check must not crash on mixed key types.
+    def test_mixed_key_types_do_not_crash_edit_check(self):
+        import io
+
+        stream = io.StringIO()
+        pipeline = self._pipeline(stream, result_interceptors=[StubResultInterceptor("noop")])
+        tree = {"t": (1, 2), 1: "x"}
+        assert pipeline.process_result_tree(CALL, tree).tree is tree
