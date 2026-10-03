@@ -100,24 +100,41 @@ uvx --from mcp-tollbooth tollbooth --help
 
 ```bash
 uv tool install mcp-tollbooth    # or: pipx install mcp-tollbooth
-
-# 1. Bootstrap a gateway config from your existing client config
-#    (or start from examples/tollbooth.yaml)
-tollbooth import ~/Library/Application\ Support/Claude/claude_desktop_config.json   # or .mcp.json
-
-# 2. Start in observe mode: add `mode: observe` to tollbooth.yaml. Nothing is
-#    blocked or redacted yet — every decision is only recorded.
-tollbooth validate -c tollbooth.yaml
-
-# 3. Emit the client config block and paste it into your client's MCP config
-#    (.mcp.json, claude_desktop_config.json, ...)
-tollbooth emit-config -c tollbooth.yaml
-
-# 4. Use your agent for a while, then see what tollbooth would have caught
-tollbooth report -c tollbooth.yaml
+tollbooth init
 ```
 
-Your client then talks to `tollbooth run -c tollbooth.yaml`, which proxies everything through the pipeline. When the report looks right, set `mode: enforce` (or delete the line) and restart your client.
+`init` finds the agents installed on your machine (Claude Code, Claude Desktop, Cursor), shows exactly which files it will create and change, and asks before touching anything. Then it:
+
+- **Claude Code:** adds `PreToolUse`/`PostToolUse` hooks to `~/.claude/settings.json`. These cover Claude's built-in tools (Bash, Read, Write, …) **and** every MCP tool. Your existing hooks are kept, and `~/.claude.json` is never touched.
+- **Claude Desktop and Cursor:** moves their MCP servers behind the tollbooth gateway. Servers it can't wrap (SSE, disabled) are left alone and listed as not protected.
+- Writes one config per client to `~/.config/tollbooth/<client>.yaml`, containing a starter policy of tripwires for risky agent behavior. All configs share one audit log, `~/.config/tollbooth/audit.jsonl`.
+
+Every config starts in **observe mode**, so nothing is blocked or redacted yet. Restart your clients, use your agent as usual, and then:
+
+```bash
+tollbooth report
+```
+
+When the report looks right, change `mode: observe` to `mode: enforce` in the config it names, and restart the client.
+
+Every client file is backed up (to `~/.config/tollbooth/backups/`) before it changes. `tollbooth uninstall` removes exactly what `init` added and keeps any later edits you made. `init --dry-run` previews without changing anything, `--yes` skips the prompt, and `--client <name>` limits the run to one client.
+
+<details>
+<summary>Advanced: wire a client by hand</summary>
+
+```bash
+# Bootstrap a gateway config from an existing client config (or start from examples/tollbooth.yaml)
+tollbooth import ~/Library/Application\ Support/Claude/claude_desktop_config.json   # or .mcp.json
+tollbooth validate -c tollbooth.yaml
+
+# Paste the emitted block into your client's MCP config...
+tollbooth emit-config -c tollbooth.yaml
+# ...or, for Claude Code, the hooks block into ~/.claude/settings.json
+tollbooth emit-config --claude-hooks -c tollbooth.yaml
+```
+
+The client then talks to `tollbooth run -c tollbooth.yaml`, which proxies everything through the pipeline.
+</details>
 
 ## Upstream servers
 
@@ -363,7 +380,7 @@ Stated plainly, because a security tool that overclaims is worse than one that d
 
 | Module | Responsibility |
 |--------|---------------|
-| `main` | CLI: `run`, `emit-config`, `validate`, `import`, `report`, `audit verify\|query\|replay`, `hook pre\|post`, `auth login\|status\|logout` |
+| `main` | CLI: `init`, `uninstall`, `run`, `emit-config`, `validate`, `import`, `report`, `audit verify\|query\|replay`, `hook pre\|post`, `auth login\|status\|logout` |
 | `oauth` | OAuth for HTTP upstreams (N2): on-disk token store (0600), loopback callback, fail-closed/interactive provider |
 | `config` | Load + pydantic-validate `tollbooth.yaml`; emit/import client config |
 | `proxy` | Client-facing MCP server; tool aggregation + namespacing; routes through the pipeline |
@@ -373,6 +390,8 @@ Stated plainly, because a security tool that overclaims is worse than one that d
 | `dlp` | Secrets / PAN (Luhn) / PII patterns; overlap suppression; direction-aware actions |
 | `audit` | Hash-chained JSONL log; opt-in HMAC + payload recording; query/replay |
 | `report` | Plain-language summary of a trail: findings by rule/pattern, observed vs enforced |
+| `onboard` | `init`/`uninstall`: client detection; backed-up, atomic, compare-and-swap edits of client configs |
+| `starter` | The commented starter policy `init` writes (tripwires, each tested for fire + near-miss) |
 | `plugins` | Config-declared interceptor loading + fail-fast validation; documented public API |
 | `hook` | Claude Code hook adapter: stdin event → pipeline → hook decision JSON |
 

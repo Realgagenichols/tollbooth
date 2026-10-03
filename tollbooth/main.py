@@ -390,9 +390,11 @@ def _report_config_hint(
     observed findings (the log records digests, never paths); failing a match,
     any config there still in observe mode. If every config there already
     enforces, no hint. With no configs there at all, a generic hint."""
+    from tollbooth.onboard import show
+
     if args.config:
         path = Path(args.config)
-        return str(path.resolve()), load_config(path).mode == "observe"
+        return show(path.resolve(), Path.home()), load_config(path).mode == "observe"
     matches, observing, loadable = [], [], 0
     for candidate in sorted(default_config_dir().glob("*.yaml")):
         if not candidate.is_file():
@@ -403,9 +405,9 @@ def _report_config_hint(
             continue  # a broken config can't be the one that produced the events
         loadable += 1
         if config.mode == "observe":
-            observing.append(str(candidate))
+            observing.append(show(candidate, Path.home()))
             if config_digest(config) in digests:
-                matches.append(str(candidate))
+                matches.append(show(candidate, Path.home()))
     # Falling back to "whatever observes" is only a fair guess when the log is
     # the shared default one those configs write to (Opus I3).
     using_default_log = not args.log or Path(args.log).resolve() == default_audit_log().resolve()
@@ -460,6 +462,7 @@ def _consent(args: argparse.Namespace, question: str) -> bool | None:
     plan first and must agree (or pass --yes)."""
     if args.yes:
         return True
+    sys.stdout.flush()  # the plan must appear before any prompt or refusal
     if not sys.stdin.isatty():
         print("Re-run with --yes to apply (or --dry-run to only preview).", file=sys.stderr)
         return None

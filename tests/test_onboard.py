@@ -407,7 +407,7 @@ class TestUninstall:
         plan = build_uninstall_plan(home, env, platform)
         messages = "\n".join(apply_uninstall(plan))
         assert (cfg_dir / "cursor.yaml").exists() and (cfg_dir / "audit.jsonl").exists()
-        assert str(cfg_dir) in messages
+        assert "~/.config/tollbooth" in messages
 
     def test_nothing_installed(self, sandbox):
         home, env, platform = sandbox
@@ -502,7 +502,7 @@ class TestCli:
     def test_dry_run_changes_nothing(self, cli_home, monkeypatch, capsys):
         before = snapshot(cli_home)
         code, out, _ = self.run_cli(monkeypatch, capsys, "init", "--dry-run")
-        assert code == 0 and "write" in out
+        assert code == 0 and "create" in out
         assert snapshot(cli_home) == before
 
     def test_tty_decline_changes_nothing(self, cli_home, monkeypatch, capsys):
@@ -538,3 +538,32 @@ class TestCli:
         (cli_home / ".cursor" / "mcp.json").write_text("{ broken", encoding="utf-8")
         code, _, err = self.run_cli(monkeypatch, capsys, "init", "--client", "cursor", "--yes")
         assert code == 2 and "not valid JSON" in err
+
+
+class TestPresentation:
+    def test_uninstall_restores_original_bytes(self, sandbox):
+        home, env, platform = sandbox
+        files = [home / ".claude" / "settings.json", home / ".cursor" / "mcp.json",
+                 home / "Library/Application Support/Claude/claude_desktop_config.json"]
+        for f in files:  # hand formatting the re-serializer would never produce
+            f.write_text(json.dumps(read_json(f), indent=4, sort_keys=True), encoding="utf-8")
+        before = {f: f.read_bytes() for f in files}
+        init(home, env, platform)
+        apply_uninstall(build_uninstall_plan(home, env, platform))
+        assert {f: f.read_bytes() for f in files} == before
+
+    def test_edited_after_init_is_not_byte_restored(self, sandbox):
+        # Control: when content differs from the backup, our serialization is used
+        # (the user's later edit must survive, not be swapped for old bytes).
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        init(home, env, platform, only="cursor")
+        write_json_atomic(path, lambda d: {**d, "extra": 1})
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        assert read_json(path)["extra"] == 1
+
+    def test_plan_shows_home_relative_paths(self, sandbox):
+        home, env, platform = sandbox
+        text = render_plan(build_init_plan(home, env, binary=BIN, platform=platform))
+        assert "~/.cursor/mcp.json" in text and "~/.config/tollbooth/cursor.yaml" in text
+        assert str(home) not in text

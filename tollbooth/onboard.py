@@ -87,6 +87,13 @@ def _load_json_object(raw: bytes, path: Path) -> dict:
     return data
 
 
+def _same_json(raw: bytes, data: dict) -> bool:
+    try:
+        return json.loads(raw.decode("utf-8")) == data
+    except (ValueError, RecursionError):
+        return False
+
+
 def _read_bytes(path: Path) -> bytes | None:
     try:
         return path.read_bytes()
@@ -97,7 +104,11 @@ def _read_bytes(path: Path) -> bytes | None:
 
 
 def write_json_atomic(
-    path: Path, transform: Callable[[dict], dict], *, retries: int = 3
+    path: Path,
+    transform: Callable[[dict], dict],
+    *,
+    retries: int = 3,
+    exact_bytes: bytes | None = None,
 ) -> None:
     """Apply `transform` to the JSON object in `path`, safely.
 
@@ -106,12 +117,18 @@ def write_json_atomic(
     preserving mode bits. Immediately before the replace the file is re-read:
     if another writer changed it, we start over (compare-and-swap, P8) and give
     up after `retries` attempts, leaving the file untouched.
+
+    exact_bytes (uninstall): when the transformed object equals the JSON in
+    these bytes, write them verbatim — the user's original formatting comes
+    back, not our re-serialization.
     """
     target = path.resolve()
     for _ in range(retries):
         before = _read_bytes(target)
         data = transform(_load_json_object(before or b"", target))
         payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        if exact_bytes is not None and _same_json(exact_bytes, data):
+            payload = exact_bytes
         mode = (
             target.stat().st_mode & 0o7777 if before is not None else 0o600
         )
@@ -215,8 +232,17 @@ class ClientPlan:
     kept: list[tuple[str, str]] = field(default_factory=list)  # (name, why)
 
 
+def show(path: Path, home: Path) -> str:
+    """Display form: `~/...` under the home directory (plans are read by people)."""
+    try:
+        return f"~/{path.relative_to(home)}"
+    except ValueError:
+        return str(path)
+
+
 @dataclass
 class InitPlan:
+    home: Path
     binary: str
     install_cmd: list[str] | None
     config_dir: Path
@@ -322,6 +348,7 @@ def build_init_plan(
         planner = _plan_hooks_client if client.kind == "hooks" else _plan_gateway_client
         plans.append(planner(client, config_path))
     return InitPlan(
+        home=home,
         binary=binary,
         install_cmd=install_cmd if any(p.status == "install" for p in plans) else None,
         config_dir=config_dir,
@@ -340,9 +367,8 @@ def render_plan(plan: InitPlan) -> str:
         name = cp.client.name
         if cp.status == "install":
             lines.append(f"{name}: {cp.reason}")
-            lines.append(f"  write   {cp.config_path}  (observe mode, starter policy)")
-            lines.append(f"  backup  {cp.client.path}")
-            lines.append(f"  modify  {cp.client.path}")
+            lines.append(f"  create  {show(cp.config_path, plan.home)}  (observe mode)")
+            lines.append(f"  modify  {show(cp.client.path, plan.home)}  (backed up first)")
             if cp.wrapped:
                 lines.append(f"  protect {', '.join(cp.wrapped)}")
         else:
@@ -352,7 +378,7 @@ def render_plan(plan: InitPlan) -> str:
         for kept, why in cp.kept:
             lines.append(f"  not protected: {kept} ({why})")
     if any(cp.status == "install" for cp in plan.clients):
-        lines.append(f"Audit log: {plan.audit_log}")
+        lines.append(f"Audit log: {show(plan.audit_log, plan.home)}")
     return "\n".join(lines) + "\n"
 
 
@@ -421,7 +447,7 @@ def apply_plan(
         except Exception:
             cp.config_path.unlink(missing_ok=True)
             raise
-        messages.append(f"{cp.client.name}: protected ({cp.config_path})")
+        messages.append(f"{cp.client.name}: protected")
     return messages
 
 
@@ -440,6 +466,7 @@ class UninstallClientPlan:
 
 @dataclass
 class UninstallPlan:
+    home: Path
     config_dir: Path
     clients: list[UninstallClientPlan]
 
@@ -512,7 +539,7 @@ def build_uninstall_plan(
         restore = {k: v for k, v in original.items() if k not in entries and k != GATEWAY_KEY}
         plans.append(UninstallClientPlan(
             client, "remove", f"restore {', '.join(restore) or 'no servers'}", restore))
-    return UninstallPlan(config_dir=config_dir, clients=plans)
+    return UninstallPlan(home=home, config_dir=config_dir, clients=plans)
 
 
 def render_uninstall_plan(plan: UninstallPlan) -> str:
@@ -522,8 +549,7 @@ def render_uninstall_plan(plan: UninstallPlan) -> str:
     for cp in plan.clients:
         if cp.status == "remove":
             lines.append(f"{cp.client.name}: {cp.reason}")
-            lines.append(f"  backup  {cp.client.path}")
-            lines.append(f"  modify  {cp.client.path}")
+            lines.append(f"  modify  {show(cp.client.path, plan.home)}  (backed up first)")
         else:
             lines.append(f"{cp.client.name}: {cp.reason}")
     return "\n".join(lines) + "\n"
@@ -537,8 +563,13 @@ def apply_uninstall(plan: UninstallPlan) -> list[str]:
         # Own prefix: must never match `<client>-*.json`, the init backups that
         # a later uninstall restores from.
         backup(cp.client.path, f"uninstall.{cp.client.name}", plan.config_dir / "backups")
+        # If the result matches what init backed up, restore those exact bytes.
+        latest = _latest_backup(cp.client.name, plan.config_dir / "backups")
+        original = latest.read_bytes() if latest is not None else None
         if cp.client.kind == "hooks":
-            write_json_atomic(cp.client.path, lambda d: _remove_hooks(d, plan.config_dir))
+            write_json_atomic(
+                cp.client.path, lambda d: _remove_hooks(d, plan.config_dir), exact_bytes=original
+            )
         else:
             def restore_servers(data: dict, cp: UninstallClientPlan = cp) -> dict:
                 entries = data.get("mcpServers")
@@ -548,11 +579,11 @@ def apply_uninstall(plan: UninstallPlan) -> list[str]:
                     entries.setdefault(name, entry)
                 return {**data, "mcpServers": entries}
 
-            write_json_atomic(cp.client.path, restore_servers)
+            write_json_atomic(cp.client.path, restore_servers, exact_bytes=original)
         messages.append(f"{cp.client.name}: tollbooth removed")
     if messages:
         messages.append(
-            f"Kept your gateway configs and audit log in {plan.config_dir} "
+            f"Kept your gateway configs and audit log in {show(plan.config_dir, plan.home)} "
             "(delete them yourself if you no longer need the history)."
         )
     else:
