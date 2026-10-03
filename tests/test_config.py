@@ -395,3 +395,21 @@ class TestOAuthConfig:
             load_config(write_config(tmp_path, cfg))
         assert "remote" in str(excinfo.value)
         assert "sk_secret_value_123" not in str(excinfo.value)
+
+
+class TestMode:
+    # R16: observe mode is opt-in; every existing config keeps enforcing (P66)
+    def test_missing_mode_defaults_to_enforce(self, tmp_path):
+        config = load_config(write_config(tmp_path, "servers: {}\n"))
+        assert config.mode == "enforce"
+
+    def test_observe_mode_accepted(self, tmp_path):
+        config = load_config(write_config(tmp_path, "servers: {}\nmode: observe\n"))
+        assert config.mode == "observe"
+
+    def test_unknown_mode_rejected_naming_field_and_values(self, tmp_path):
+        with pytest.raises(ConfigError) as excinfo:
+            load_config(write_config(tmp_path, "servers: {}\nmode: shadow\n"))
+        message = str(excinfo.value)
+        assert "mode" in message
+        assert "'enforce'" in message and "'observe'" in message

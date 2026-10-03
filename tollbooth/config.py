@@ -240,6 +240,10 @@ class GatewayConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     servers: dict[str, UpstreamConfig]
+    # R16: `observe` evaluates and audits everything but blocks/redacts nothing —
+    # the zero-risk first deployment. Default `enforce` keeps every existing
+    # config's behavior unchanged.
+    mode: Literal["enforce", "observe"] = "enforce"
 
     @model_validator(mode="before")
     @classmethod

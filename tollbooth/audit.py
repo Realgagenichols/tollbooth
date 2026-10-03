@@ -19,7 +19,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
-SCHEMA_VERSION = 2
+# v3 (R16): decision events may carry `observed` — what enforce mode WOULD have
+# done when the gateway ran in observe mode. `decision` still records what
+# actually happened (allow), so the record never disagrees with enforcement.
+SCHEMA_VERSION = 3
 # `prev` of the first event in a file. A chain truncated back to its first
 # event still verifies — end-truncation is detected by comparing the chain
 # head reported by `verify` against an externally recorded head.
@@ -431,6 +434,7 @@ class AuditLogger:
         call_id: str | None = None,
         args: dict | None = None,
         content: str | None = None,
+        observed: str | None = None,
     ) -> None:
         fields: dict = {
             "event": "decision",
@@ -441,10 +445,14 @@ class AuditLogger:
             "decision": decision,
             "reason_id": reason_id,
         }
+        if observed is not None:
+            fields["observed"] = observed
         # R10: payloads land in the trail only in full mode and only for
         # post-enforcement content — enforced HERE, not just at call sites,
-        # so no caller can record blocked traffic by accident.
-        if self._record == "full" and decision == "allow":
+        # so no caller can record blocked traffic by accident. R16: an
+        # observed event's payload is exactly the unblocked/unredacted value
+        # enforce mode would have stopped, so it is never recorded either.
+        if self._record == "full" and decision == "allow" and observed is None:
             if args is not None:
                 fields["args"] = args
             if content is not None:

@@ -188,7 +188,7 @@ class TestChain:
         emit_decisions(AuditLogger(stream), 1)
         [event] = events(stream)
         assert event["prev"] == GENESIS
-        assert event["v"] == 2
+        assert event["v"] == 3
 
     def test_each_event_carries_hash_of_previous_line(self):
         stream = io.StringIO()
@@ -860,3 +860,67 @@ class TestCrossProcessChain:
         for t in threads:
             t.join()
         assert verify_chain(log).events == 20
+
+
+class TestObservedEvents:
+    """R16: observe-mode events record what WOULD have happened and never payloads."""
+
+    def _observed(self, logger, **overrides):
+        fields = dict(
+            path="request", server="s", tool="t", decision="allow", reason_id="dlp:pan",
+            args={"card": "4111111111111111"}, content="secret-content-sentinel",
+            observed="deny",
+        )
+        fields.update(overrides)
+        logger.decision(**fields)
+
+    def test_observed_field_written(self):
+        stream = io.StringIO()
+        self._observed(AuditLogger(stream))
+        [event] = events(stream)
+        assert event["decision"] == "allow"
+        assert event["observed"] == "deny"
+        assert event["reason_id"] == "dlp:pan"
+
+    def test_observed_event_never_records_payload_in_full_mode(self):
+        stream = io.StringIO()
+        self._observed(AuditLogger(stream, record="full"))
+        [event] = events(stream)
+        assert "args" not in event and "content" not in event
+        raw = stream.getvalue()
+        assert "4111111111111111" not in raw
+        assert "secret-content-sentinel" not in raw
+
+    def test_unobserved_allow_still_records_payload_in_full_mode(self):
+        # Control (P21): the guard above must be specific to `observed`, not a
+        # blanket drop of all payloads.
+        stream = io.StringIO()
+        self._observed(AuditLogger(stream, record="full"), observed=None)
+        [event] = events(stream)
+        assert "observed" not in event
+        assert event["args"] == {"card": "4111111111111111"}
+
+    def test_mixed_v2_v3_log_verifies_queries_and_replays(self, tmp_path):
+        from tollbooth.audit import query_events, replay_session, verify_chain
+
+        log_path = tmp_path / "audit.jsonl"
+        with open(log_path, "w", encoding="utf-8") as handle:
+            logger = AuditLogger(handle, session_id="sess")
+            logger.decision(path="request", server="s", tool="t", decision="allow",
+                            reason_id=None)
+        # Rewrite the first event as a v2 event (re-chained), then append v3.
+        line = log_path.read_text(encoding="utf-8").rstrip("\n")
+        v2 = json.loads(line)
+        v2["v"] = 2
+        v2_line = json.dumps(v2, ensure_ascii=False)
+        log_path.write_text(v2_line + "\n", encoding="utf-8")
+        from tollbooth.audit import tail_state
+
+        with open(log_path, "a", encoding="utf-8") as handle:
+            logger = AuditLogger(handle, session_id="sess", resume=tail_state(log_path))
+            self._observed(logger)
+        head = verify_chain(log_path)
+        assert head.events == 2
+        versions = [e["v"] for e in query_events(log_path, session="sess")]
+        assert versions == [2, 3]
+        assert "allow (dlp:pan)" in replay_session(log_path, "sess")
