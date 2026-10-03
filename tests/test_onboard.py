@@ -1131,3 +1131,21 @@ class TestOpusReverifyFixes:
         code, out, _ = TestCli.run_cli(monkeypatch, capsys, "uninstall", "--client",
                                        "claude-code", "--yes")
         assert code == 1 and "still wired" in out
+
+    # Pins from the final Opus check.
+    def test_missing_config_fallback_still_never_resurrects_deleted_servers(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        init(home, env, platform, only="cursor")
+        (home / ".config" / "tollbooth" / "cursor.yaml").unlink()
+        write_json_atomic(path, lambda d: {**d, "mcpServers": {
+            k: v for k, v in d["mcpServers"].items() if k != "legacy"}})
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        assert set(read_json(path)["mcpServers"]) == {"github", "linear"}
+
+    def test_hand_wired_tollbooth_dir_with_other_name_is_not_stale(self, sandbox):
+        home, env, platform = sandbox
+        self._add_hand_hooks(home / ".claude" / "settings.json",
+                             f"{BIN} hook {{kind}} -c /home/me/tollbooth/mine.yaml")
+        plan = build_uninstall_plan(home, env, platform, only="claude-code")
+        assert plan.clients[0].status == "absent" and "by hand" in plan.clients[0].reason
