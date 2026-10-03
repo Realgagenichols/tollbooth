@@ -526,7 +526,11 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     try:
         plan = build_uninstall_plan(Path.home(), os.environ, only=args.client)
         print(render_uninstall_plan(plan), end="")
-        refused = any(cp.status == "refuse" for cp in plan.clients)
+        # Exit 1 whenever tollbooth may still be wired: a refused client, or
+        # stale hooks from an earlier init that this run couldn't remove.
+        refused = any(
+            cp.status == "refuse" or cp.leftover_stale for cp in plan.clients
+        )
         if not any(cp.status == "remove" for cp in plan.clients):
             print("Nothing to remove.")
             return 1 if refused else 0

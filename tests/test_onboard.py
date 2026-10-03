@@ -951,3 +951,183 @@ class TestOpusO2Fixes:
         plan, _ = init(home, env, platform, only="claude-code")
         assert plan.clients[0].status == "refuse"
         assert path.read_bytes() == before
+
+
+class TestOpusReverifyFixes:
+    """Opus re-verification: R1-R3, the R4 untested guards, INFOs 1-3."""
+
+    HAND = "/opt/tb/tollbooth hook {kind} -c /home/me/proj/tb.yaml"
+
+    @staticmethod
+    def _add_hand_hooks(path, cmd):
+        def add(d):
+            hooks = dict(d.get("hooks", {}))
+            for event, kind in (("PreToolUse", "pre"), ("PostToolUse", "post")):
+                hooks[event] = list(hooks.get(event, [])) + [{"matcher": "*", "hooks": [
+                    {"type": "command", "command": cmd.format(kind=kind)}]}]
+            return {**d, "hooks": hooks}
+        write_json_atomic(path, add)
+
+    # R1
+    def test_uninstall_does_not_claim_removed_while_stale_init_hooks_live(self, sandbox):
+        home, env, platform = sandbox
+        init(home, {"XDG_CONFIG_HOME": str(home / "xdg1")}, platform, only="claude-code")
+        plan, _ = init(home, env, platform, only="claude-code")
+        assert plan.clients[0].status == "refuse"  # init won't stack a second pair
+        assert "earlier" in plan.clients[0].reason
+
+    def test_uninstall_reports_leftover_stale_hooks(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".claude" / "settings.json"
+        init(home, env, platform, only="claude-code")
+        stale = str(home / "xdg1" / "tollbooth" / "claude-code.yaml")
+        self._add_hand_hooks(path, f"{BIN} hook {{kind}} -c {stale}")
+        plan = build_uninstall_plan(home, env, platform, only="claude-code")
+        [cp] = plan.clients
+        assert cp.status == "remove" and cp.leftover_stale
+        messages = "\n".join(apply_uninstall(plan))
+        assert "still wired" in messages
+
+    # R2
+    def test_hand_wired_hooks_are_left_alone_without_nagging(self, sandbox):
+        home, env, platform = sandbox
+        self._add_hand_hooks(home / ".claude" / "settings.json", self.HAND)
+        plan = build_uninstall_plan(home, env, platform, only="claude-code")
+        assert plan.clients[0].status == "absent"
+        assert "by hand" in plan.clients[0].reason and "XDG" not in plan.clients[0].reason
+
+    def test_init_refuses_to_stack_on_hand_wired_hooks(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".claude" / "settings.json"
+        self._add_hand_hooks(path, self.HAND)
+        before = path.read_bytes()
+        plan, _ = init(home, env, platform, only="claude-code")
+        assert plan.clients[0].status == "refuse" and "by hand" in plan.clients[0].reason
+        assert path.read_bytes() == before
+
+    def test_hand_wired_gateway_entry_is_absent_not_refused(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"tollbooth": {
+            "command": BIN, "args": ["run", "-c", "/home/me/proj/tb.yaml"]}}}), encoding="utf-8")
+        plan = build_uninstall_plan(home, env, platform, only="cursor")
+        assert plan.clients[0].status == "absent" and "by hand" in plan.clients[0].reason
+
+    # R3
+    @pytest.mark.parametrize("damage", ["rename", "typo"])
+    def test_uninstall_works_when_gateway_config_is_broken(self, sandbox, damage):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        original = read_json(path)
+        init(home, env, platform, only="cursor")
+        cfg = home / ".config" / "tollbooth" / "cursor.yaml"
+        if damage == "rename":
+            cfg.rename(cfg.with_suffix(".bak"))
+        else:
+            cfg.write_text(cfg.read_text(encoding="utf-8") + "bogus_key: 1\n", encoding="utf-8")
+        plan = build_uninstall_plan(home, env, platform, only="cursor")
+        assert plan.clients[0].status == "remove"
+        apply_uninstall(plan)
+        assert read_json(path) == original
+
+    def test_missing_config_message_says_missing_and_how_to_repair(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform, only="cursor")
+        (home / ".config" / "tollbooth" / "cursor.yaml").unlink()
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
+        reason = plan.clients[0].reason
+        assert plan.clients[0].status == "broken"
+        assert "missing" in reason and "exists" not in reason
+        assert "tollbooth uninstall" in reason
+
+    # R4 guards
+    def test_uninstall_exits_one_when_one_refused_and_one_removed(
+        self, sandbox, monkeypatch, capsys
+    ):
+        home, _, _ = sandbox
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(onboard, "resolve_binary", lambda **kw: (BIN, None))
+        TestCli.run_cli(monkeypatch, capsys, "init", "--yes")
+        (home / ".cursor" / "mcp.json").write_text("{ broken", encoding="utf-8")
+        code, out, _ = TestCli.run_cli(monkeypatch, capsys, "uninstall", "--yes")
+        assert code == 1 and "claude-code: tollbooth removed" in out
+
+    def test_relative_claude_config_dir_is_refused_not_silently_ignored(self, tmp_path):
+        (tmp_path / ".claude").mkdir()
+        plan = build_init_plan(tmp_path, {"CLAUDE_CONFIG_DIR": "rel/cc"}, binary=BIN,
+                               platform="linux")
+        [cp] = plan.clients
+        assert cp.status == "refuse" and "CLAUDE_CONFIG_DIR" in cp.reason
+
+    def test_gateway_entry_must_have_exact_run_shape(self, sandbox):
+        home, env, platform = sandbox
+        cfg = home / ".config" / "tollbooth" / "cursor.yaml"
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"tollbooth": {
+            "command": BIN, "args": ["serve", "-c", str(cfg)]}}}), encoding="utf-8")
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
+        assert plan.clients[0].status == "refuse"
+
+    def test_kept_names_are_escaped(self, sandbox):
+        home, env, platform = sandbox
+        (home / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {
+            "ok": {"command": "x"}, "e\x1b[2Jvil": {"type": "sse", "url": "https://x"}}}),
+            encoding="utf-8")
+        text = render_plan(build_init_plan(home, env, binary=BIN, platform=platform))
+        assert "\x1b" not in text and "not protected: e\\x1b[2Jvil" in text
+
+    def test_uv_tool_dir_failure_is_a_clean_error(self, tmp_path):
+        import subprocess
+
+        cache = tmp_path / "cache"
+        prefix = cache / "archive-v0" / "x"
+        prefix.mkdir(parents=True)
+
+        def run(cmd, **kwargs):
+            if cmd[1:] == ["tool", "dir", "--bin"]:
+                raise subprocess.CalledProcessError(2, cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{cache}\n", stderr="")
+
+        with pytest.raises(OnboardError, match="uv tool dir"):
+            resolve_binary(prefix=prefix, env={"UV": "uv"}, version="1", run=run)
+
+    def test_relative_hook_binary_is_broken(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform, only="claude-code")
+        path = home / ".claude" / "settings.json"
+        path.write_text(path.read_text(encoding="utf-8").replace(BIN, "tollbooth"),
+                        encoding="utf-8")
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="claude-code")
+        assert plan.clients[0].status == "broken"
+
+    # INFOs
+    def test_uninstall_unknown_client_errors_like_init(self, sandbox):
+        home, env, _ = sandbox
+        with pytest.raises(OnboardError, match="not found"):
+            build_uninstall_plan(home, env, "linux", only="claude-desktop")
+
+    def test_non_finite_number_refused_at_plan_time(self, sandbox):
+        home, env, platform = sandbox
+        (home / ".cursor" / "mcp.json").write_text(
+            '{"mcpServers": {"a": {"command": "x"}}, "n": 1e400}', encoding="utf-8")
+        plan = build_init_plan(home, env, binary=BIN, platform=platform)
+        status = {c.client.name: c.status for c in plan.clients}
+        assert status["cursor"] == "refuse" and status["claude-code"] == "install"
+
+    def test_uninstall_cli_exits_one_when_stale_hooks_remain(
+        self, sandbox, monkeypatch, capsys
+    ):
+        home, _, _ = sandbox
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(onboard, "resolve_binary", lambda **kw: (BIN, None))
+        TestCli.run_cli(monkeypatch, capsys, "init", "--client", "claude-code", "--yes")
+        stale = str(home / "xdg1" / "tollbooth" / "claude-code.yaml")
+        self._add_hand_hooks(home / ".claude" / "settings.json",
+                             f"{BIN} hook {{kind}} -c {stale}")
+        code, out, _ = TestCli.run_cli(monkeypatch, capsys, "uninstall", "--client",
+                                       "claude-code", "--yes")
+        assert code == 1 and "still wired" in out

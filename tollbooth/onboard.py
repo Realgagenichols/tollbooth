@@ -83,7 +83,12 @@ def detect_clients(
         claude_dir = home / override[2:]
     elif os.path.isabs(override):
         claude_dir = Path(override)
-    if claude_dir.is_dir():
+    elif override:
+        # Relative: we can't know what Claude Code resolves it against. Report
+        # the client (planners refuse it) rather than silently wiring ~/.claude.
+        clients.append(Client("claude-code", "hooks", Path(override) / "settings.json"))
+        claude_dir = None
+    if claude_dir is not None and claude_dir.is_dir():
         clients.append(Client("claude-code", "hooks", claude_dir / "settings.json"))
     if platform == "darwin":
         desktop = (
@@ -109,6 +114,10 @@ def _load_json_object(raw: bytes, path: Path) -> dict:
         raise OnboardError(f"{path} is not valid JSON; leaving it untouched") from exc
     if not isinstance(data, dict):
         raise OnboardError(f"{path} is not a JSON object; leaving it untouched")
+    try:
+        json.dumps(data, allow_nan=False)
+    except ValueError as exc:  # 1e400 parses as inf: we could never write it back
+        raise OnboardError(f"{path} holds a number JSON can't represent") from exc
     return data
 
 
@@ -338,11 +347,34 @@ def _load_existing(config_path: Path, home: Path):
     """(GatewayConfig, "") for a loadable existing config, else (None, why)."""
     from tollbooth.config import ConfigError, load_config
 
+    where = show(config_path, home)
+    if not config_path.exists():
+        return None, f"{where} is missing"
     try:
         return load_config(config_path), ""
     except ConfigError as exc:
-        where = show(config_path, home)
         return None, f"{where} exists but can't be loaded ({exc}); fix or rename it"
+
+
+_REPAIR = "; to repair, run `tollbooth uninstall`, then `tollbooth init`"
+
+
+def _is_init_style(path: Path, client: str) -> bool:
+    """A `<dir>/tollbooth/<client>.yaml` path — what SOME init wrote, possibly
+    under a different XDG_CONFIG_HOME. Anything else was wired by hand."""
+    return path.parent.name == "tollbooth" and path.name == f"{client}.yaml"
+
+
+def _not_ours_reason(paths: list[Path], client: str, home: Path) -> str:
+    stale = [p for p in paths if _is_init_style(p, client)]
+    if stale:
+        where = ", ".join(sorted({show(p, home) for p in stale}))
+        return (
+            f"already wired by an earlier `tollbooth init` to {where} (a different "
+            "XDG_CONFIG_HOME); run `tollbooth uninstall` with that XDG_CONFIG_HOME first"
+        )
+    where = ", ".join(sorted({show(p, home) for p in paths}))
+    return f"already wired by hand to {where}; remove those hooks first, or leave it as is"
 
 
 def _wiring_problem(binary: str, config_path: Path, home: Path) -> str | None:
@@ -395,13 +427,21 @@ def _plan_hooks_client(client: Client, config_path: Path, home: Path) -> ClientP
             f"the hooks block in {show(client.path, home)} isn't the expected shape; "
             "fix it or wire tollbooth by hand", config_path,
         )
-    ours = [h for h in _tollbooth_hooks(settings) if h[1] == config_path]
+    found = _tollbooth_hooks(settings)
+    ours = [h for h in found if h[1] == config_path]
+    others = [path for _, path, _ in found if path != config_path]
+    if others:
+        # Stacking a second pair would evaluate every tool call twice under
+        # two policies — and a stale pair would survive our uninstall.
+        return ClientPlan(
+            client, "refuse", _not_ours_reason(others, client.name, home), config_path
+        )
     kinds = {kind for kind, _, _ in ours}
     if kinds == {"pre", "post"}:
         for _, _, binary in ours:
             problem = _wiring_problem(binary, config_path, home)
             if problem:
-                return ClientPlan(client, "broken", problem, config_path)
+                return ClientPlan(client, "broken", problem + _REPAIR, config_path)
         return ClientPlan(client, "already", "already protected", config_path)
     plan = ClientPlan(client, "install", "hooks on every tool call (built-in and MCP)",
                       config_path)
@@ -424,7 +464,7 @@ def _plan_gateway_client(client: Client, config_path: Path, home: Path) -> Clien
         if target is not None and target[1] == config_path:
             problem = _wiring_problem(target[0], config_path, home)
             if problem:
-                return ClientPlan(client, "broken", problem, config_path)
+                return ClientPlan(client, "broken", problem + _REPAIR, config_path)
             return ClientPlan(client, "already", "already protected", config_path)
         return ClientPlan(
             client, "refuse",
@@ -432,25 +472,8 @@ def _plan_gateway_client(client: Client, config_path: Path, home: Path) -> Clien
             "and doesn't point at this setup", config_path,
         )
     plan = ClientPlan(client, "install", "", config_path)
-    for name, entry in entries.items():
-        if not isinstance(entry, dict):
-            plan.kept.append((name, "not a server entry"))
-        elif entry.get("disabled") is True:
-            plan.kept.append((name, "disabled"))
-        elif entry.get("type") == "sse":
-            plan.kept.append((name, "SSE transport is not supported by the gateway"))
-        elif _uses_client_interpolation(entry):
-            # The gateway would pass `${env:X}` through literally — a silent
-            # auth/launch failure. Leave it with the client, which expands it.
-            plan.kept.append((name, "uses client-side ${...} interpolation"))
-        else:
-            try:
-                plan.servers[name] = _route_server_entry(name, entry)
-            except ValueError as exc:
-                # Sanitized (no values): _route_server_entry renders location/type only.
-                plan.kept.append((name, f"cannot gateway it ({exc})"))
-                continue
-            plan.wrapped.append(name)
+    plan.servers, plan.kept = _classify_entries(entries)
+    plan.wrapped = list(plan.servers)
     if not plan.wrapped:
         plan.status, plan.reason = "skip", "no MCP servers that the gateway can wrap"
         return plan
@@ -470,6 +493,36 @@ def _plan_gateway_client(client: Client, config_path: Path, home: Path) -> Clien
                 f"different from what {client.name} has now; rename or delete it to start fresh"
             )
     return plan
+
+
+def _classify_entries(
+    entries: Mapping[str, object],
+) -> tuple[dict[str, UpstreamConfig], list[tuple[str, str]]]:
+    """Split client server entries into (gateway-able servers, kept + why).
+    The ONE classifier: init uses it to decide what moves, and uninstall falls
+    back to it to know what init moved when the gateway config is unreadable."""
+    servers: dict[str, UpstreamConfig] = {}
+    kept: list[tuple[str, str]] = []
+    for name, entry in entries.items():
+        if name == GATEWAY_KEY:
+            continue
+        if not isinstance(entry, dict):
+            kept.append((name, "not a server entry"))
+        elif entry.get("disabled") is True:
+            kept.append((name, "disabled"))
+        elif entry.get("type") == "sse":
+            kept.append((name, "SSE transport is not supported by the gateway"))
+        elif _uses_client_interpolation(entry):
+            # The gateway would pass `${env:X}` through literally — a silent
+            # auth/launch failure. Leave it with the client, which expands it.
+            kept.append((name, "uses client-side ${...} interpolation"))
+        else:
+            try:
+                servers[name] = _route_server_entry(name, entry)
+            except ValueError as exc:
+                # Sanitized (no values): _route_server_entry renders location/type only.
+                kept.append((name, f"cannot gateway it ({exc})"))
+    return servers, kept
 
 
 def _same_servers(a: Mapping[str, UpstreamConfig], b: Mapping[str, UpstreamConfig]) -> bool:
@@ -498,6 +551,12 @@ def build_init_plan(
     for client in clients:
         config_path = config_dir / f"{client.name}.yaml"
         planner = _plan_hooks_client if client.kind == "hooks" else _plan_gateway_client
+        if not client.path.is_absolute():
+            plans.append(ClientPlan(
+                client, "refuse",
+                "CLAUDE_CONFIG_DIR is a relative path; set it to an absolute path", config_path,
+            ))
+            continue
         try:
             plans.append(planner(client, config_path, home))
         except OnboardError as exc:
@@ -647,6 +706,10 @@ class UninstallClientPlan:
     status: UninstallStatus
     reason: str
     restore: dict[str, object] = field(default_factory=dict)  # gateway: entries to put back
+    # Hooks from an earlier init under another XDG_CONFIG_HOME that this run
+    # can't safely remove: reported after removal, and the command exits 1.
+    leftover_stale: list[Path] = field(default_factory=list)
+    note: str = ""  # e.g. hand-wired hooks left alone
 
 
 @dataclass
@@ -707,23 +770,39 @@ def build_uninstall_plan(
     clients = detect_clients(home, env, platform)
     if only is not None:
         clients = [c for c in clients if c.name == only]
+        if not clients:
+            raise OnboardError(f"client {only!r} was not found on this machine")
     plans = []
     for client in clients:
+        if not client.path.is_absolute():
+            plans.append(UninstallClientPlan(
+                client, "refuse",
+                "CLAUDE_CONFIG_DIR is a relative path; set it to an absolute path"))
+            continue
         try:
             data = _load_json_object(_read_bytes(client.path) or b"", client.path)
         except OnboardError as exc:
             plans.append(UninstallClientPlan(client, "refuse", str(exc)))
             continue
         if client.kind == "hooks":
-            if _remove_hooks(data, config_dir) != data:
-                plans.append(UninstallClientPlan(client, "remove", "remove tollbooth hooks"))
-                continue
-            elsewhere = [path for _, path, _ in _tollbooth_hooks(data)]
-            if elsewhere:  # e.g. XDG_CONFIG_HOME changed since init: say so, loudly
+            after = _remove_hooks(data, config_dir)
+            left = [path for _, path, _ in _tollbooth_hooks(after)]
+            stale = sorted({p for p in left if _is_init_style(p, client.name)})
+            hand = sorted({p for p in left if not _is_init_style(p, client.name)})
+            note = (
+                "also wired by hand to " + ", ".join(show(p, home) for p in hand)
+                + " (left alone)" if hand else ""
+            )
+            if after != data:
                 plans.append(UninstallClientPlan(
-                    client, "refuse", _outside_reason(elsewhere, config_dir, home)))
+                    client, "remove", "remove tollbooth hooks", leftover_stale=stale, note=note))
+            elif stale:  # e.g. XDG_CONFIG_HOME changed since init: say so, loudly
+                plans.append(UninstallClientPlan(
+                    client, "refuse", _outside_reason(stale, config_dir, home)))
             else:
-                plans.append(UninstallClientPlan(client, "absent", "not installed"))
+                plans.append(UninstallClientPlan(
+                    client, "absent",
+                    f"not installed by init; {note}" if note else "not installed"))
             continue
         entries = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
         target = _gateway_target(entries.get(GATEWAY_KEY))
@@ -731,17 +810,19 @@ def build_uninstall_plan(
             plans.append(UninstallClientPlan(client, "absent", "not installed"))
             continue
         if target[1].parent != config_dir:
-            plans.append(UninstallClientPlan(
-                client, "refuse", _outside_reason([target[1]], config_dir, home)))
+            if _is_init_style(target[1], client.name):
+                plans.append(UninstallClientPlan(
+                    client, "refuse", _outside_reason([target[1]], config_dir, home)))
+            else:
+                plans.append(UninstallClientPlan(
+                    client, "absent",
+                    "not installed by init; wired by hand to "
+                    f"{show(target[1], home)} (left alone)"))
             continue
         latest = _latest_backup(client.name, config_dir / "backups")
         if latest is None:
             plans.append(UninstallClientPlan(
                 client, "refuse", f"no backup found in {show(config_dir / 'backups', home)}"))
-            continue
-        config, why = _load_existing(target[1], home)
-        if config is None:
-            plans.append(UninstallClientPlan(client, "refuse", why))
             continue
         try:
             original = _load_json_object(latest.read_bytes(), latest).get("mcpServers")
@@ -749,11 +830,12 @@ def build_uninstall_plan(
             plans.append(UninstallClientPlan(client, "refuse", f"cannot read backup ({exc})"))
             continue
         original = original if isinstance(original, dict) else {}
-        # Only servers init MOVED (the gateway config's) come back — never ones
-        # it left in place that the user has since deleted.
-        restore = {
-            k: original[k] for k in config.servers if k in original and k not in entries
-        }
+        config, why = _load_existing(target[1], home)
+        # Only servers init MOVED come back — never ones it left in place that
+        # the user has since deleted. The gateway config lists them; if it's
+        # missing or broken, re-run init's own classifier on the backup.
+        moved = set(config.servers) if config is not None else set(_classify_entries(original)[0])
+        restore = {k: original[k] for k in original if k in moved and k not in entries}
         plans.append(UninstallClientPlan(
             client, "remove", f"restore {', '.join(map(_safe, restore)) or 'no servers'}",
             restore))
@@ -768,6 +850,11 @@ def render_uninstall_plan(plan: UninstallPlan) -> str:
         if cp.status == "remove":
             lines.append(f"{cp.client.name}: {cp.reason}")
             lines.append(f"  modify  {show(cp.client.path, plan.home)}  (backed up first)")
+            if cp.leftover_stale:
+                lines.append("  still wired afterwards: " + _outside_reason(
+                    cp.leftover_stale, plan.config_dir, plan.home))
+            if cp.note:
+                lines.append(f"  {cp.note}")
         else:
             lines.append(f"{cp.client.name}: {cp.reason}")
     return "\n".join(lines) + "\n"
@@ -784,7 +871,13 @@ def apply_uninstall(plan: UninstallPlan) -> list[str]:
             if messages:
                 raise PartialApplyError(f"{cp.client.name}: {exc}", messages) from exc
             raise
-        messages.append(f"{cp.client.name}: tollbooth removed")
+        if cp.leftover_stale:
+            messages.append(
+                f"{cp.client.name}: tollbooth removed, but still wired — "
+                + _outside_reason(cp.leftover_stale, plan.config_dir, plan.home)
+            )
+        else:
+            messages.append(f"{cp.client.name}: tollbooth removed")
     if messages:
         messages.append(
             f"Kept your gateway configs and audit log in {show(plan.config_dir, plan.home)} "
