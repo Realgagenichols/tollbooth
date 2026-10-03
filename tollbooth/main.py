@@ -8,9 +8,7 @@ import sys
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-from typing import TextIO
-
-import anyio
+from typing import TYPE_CHECKING, TextIO
 
 from tollbooth.audit import (
     AuditError,
@@ -33,15 +31,15 @@ from tollbooth.config import (
     render_starter_yaml,
 )
 from tollbooth.hook import emit_hooks_config, run_hook
-from tollbooth.oauth import (
-    FileTokenStorage,
-    OAuthFlowError,
-    perform_login,
-)
 from tollbooth.pipeline import Pipeline
 from tollbooth.plugins import build_interceptors, load_plugins
-from tollbooth.proxy import Gateway
-from tollbooth.upstream import UpstreamError, build_upstream
+
+# The MCP SDK (and anyio/httpx under it) is imported lazily, inside the
+# commands that use it: `tollbooth hook` runs as a fresh process twice per
+# Claude Code tool call and must not pay ~110 ms for an SDK it never touches
+# (R20). Module-level imports here are restricted to the hook path's needs.
+if TYPE_CHECKING:
+    from tollbooth.proxy import Gateway
 
 log = logging.getLogger(__name__)
 
@@ -158,12 +156,15 @@ def build_gateway(
     *,
     audit_key: bytes | None = None,
     audit_resume: tuple[int, str] | None = None,
-) -> Gateway:
+) -> "Gateway":
     """Wire config into the runtime object graph (pipeline, upstreams, gateway).
 
     Stage order lives in build_interceptors — shared with the hook adapter.
     A broken plugin raises ConfigError here, before any upstream starts (R13).
     """
+    from tollbooth.proxy import Gateway
+    from tollbooth.upstream import build_upstream
+
     request_interceptors, result_interceptors = build_interceptors(config)
     pipeline = Pipeline(
         request_interceptors=request_interceptors,
@@ -222,6 +223,10 @@ def _open_audit_stream(config: GatewayConfig, stack: ExitStack) -> TextIO:
 
 
 def cmd_run(config_path: str) -> int:
+    import anyio
+
+    from tollbooth.upstream import UpstreamError
+
     config = load_config(config_path)
     # Seed the chain from an existing log BEFORE opening it for append, so the
     # chain spans gateway restarts (R8).
@@ -341,6 +346,10 @@ def _oauth_upstream(config: GatewayConfig, server: str) -> HttpUpstreamConfig:
 
 
 def cmd_auth_login(server: str, config_path: str) -> int:
+    import anyio
+
+    from tollbooth.oauth import OAuthFlowError, perform_login
+
     config = load_config(config_path)
     spec = _oauth_upstream(config, server)
     try:
@@ -360,6 +369,8 @@ def cmd_auth_login(server: str, config_path: str) -> int:
 
 
 def cmd_auth_status(config_path: str) -> int:
+    from tollbooth.oauth import FileTokenStorage
+
     config = load_config(config_path)
     oauth_servers = [
         name
@@ -383,6 +394,8 @@ def cmd_auth_status(config_path: str) -> int:
 
 
 def cmd_auth_logout(server: str) -> int:
+    from tollbooth.oauth import FileTokenStorage
+
     removed = FileTokenStorage(server, strict=False).delete()
     if removed:
         print(f"tollbooth: removed stored credentials for {server!r}.")

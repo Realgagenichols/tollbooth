@@ -650,3 +650,39 @@ class TestHookCli:
         emitted = json.loads(capsys.readouterr().out)
         command = emitted["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         assert "'" in command  # shlex-quoted path survives the shell
+
+
+# R20: the hook path runs as a fresh process twice per Claude Code tool call,
+# so it must not pay for the MCP SDK it never uses.
+_HOOK_PROBE = """
+import io, json, sys
+sys.argv = ["tollbooth", "hook", "pre", "-c", sys.argv[1]]
+sys.stdin = io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}}))
+from tollbooth.main import main
+try:
+    main()
+except SystemExit:
+    pass
+sys.stderr.write(json.dumps(sorted(sys.modules)))
+"""
+
+_HEAVY_MODULES = {
+    "mcp", "anyio", "httpx", "tollbooth.proxy", "tollbooth.upstream", "tollbooth.oauth",
+}
+
+
+class TestHookStartupBudget:
+    def test_hook_path_does_not_load_mcp_sdk(self, tmp_path):
+        import subprocess
+        import sys
+
+        config = tmp_path / "t.yaml"
+        config.write_text("servers: {}\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-c", _HOOK_PROBE, str(config)],
+            capture_output=True, text=True, timeout=60, check=True,
+        )
+        loaded = set(json.loads(proc.stderr.strip().splitlines()[-1]))
+        # Vacuity guard (P64): the probe really ran the hook path.
+        assert "tollbooth.hook" in loaded
+        assert loaded & _HEAVY_MODULES == set()
