@@ -196,20 +196,33 @@ def emit_hooks_config(config_path: str | Path) -> dict:
     the shell in the client's environment, not ours (lessons.md)."""
     config_path = Path(config_path)
     load_config(config_path)
-    command = shlex.quote(_gateway_command())
-    target = shlex.quote(str(config_path.resolve()))
+    return {"hooks": hook_entries(_gateway_command(), config_path.resolve())}
+
+
+def hook_entries(binary: str, config_path: Path) -> dict[str, list[dict]]:
+    """PreToolUse/PostToolUse matcher groups running the adapter — the ONE
+    construction site shared by `emit-config --claude-hooks` and `init` (R17),
+    so `uninstall` can recognize exactly what was installed."""
 
     def entry(kind: str) -> list[dict]:
-        return [
-            {
-                "matcher": "*",
-                "hooks": [
-                    {"type": "command", "command": f"{command} hook {kind} -c {target}"}
-                ],
-            }
-        ]
+        command = f"{shlex.quote(binary)} hook {kind} -c {shlex.quote(str(config_path))}"
+        return [{"matcher": "*", "hooks": [{"type": "command", "command": command}]}]
 
-    return {"hooks": {"PreToolUse": entry("pre"), "PostToolUse": entry("post")}}
+    return {"PreToolUse": entry("pre"), "PostToolUse": entry("post")}
+
+
+def parse_hook_command(command: object) -> tuple[str, Path] | None:
+    """(kind, config path) if `command` is a tollbooth adapter invocation as
+    `hook_entries` writes it (`<bin> hook pre|post -c <path>`), else None."""
+    if not isinstance(command, str):
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if len(tokens) == 5 and tokens[1] == "hook" and tokens[2] in _EVENT_NAMES and tokens[3] == "-c":
+        return tokens[2], Path(tokens[4])
+    return None
 
 
 def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:

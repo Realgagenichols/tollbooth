@@ -1,0 +1,461 @@
+"""Tests for R17 (`tollbooth init`) and R19 (`tollbooth uninstall`).
+
+Everything here runs against a SANDBOX home. The autouse guard below is a
+control that does not depend on any test's cooperation (P56): it fingerprints
+the real user's client config files and fails the test if any of them change.
+"""
+
+import hashlib
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from tollbooth import onboard
+from tollbooth.onboard import (
+    OnboardError,
+    apply_plan,
+    apply_uninstall,
+    backup,
+    build_init_plan,
+    build_uninstall_plan,
+    detect_clients,
+    render_plan,
+    resolve_binary,
+    write_json_atomic,
+)
+
+BIN = "/opt/tb/bin/tollbooth"
+
+_REAL_HOME = Path(os.path.expanduser("~"))
+_REAL_FILES = [
+    _REAL_HOME / ".claude" / "settings.json",
+    _REAL_HOME / ".claude.json",
+    _REAL_HOME / ".cursor" / "mcp.json",
+    _REAL_HOME / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json",
+]
+
+
+def _fingerprint():
+    out = {}
+    for path in _REAL_FILES:
+        try:
+            out[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            out[str(path)] = None
+    real_dir = _REAL_HOME / ".config" / "tollbooth"
+    out["dir"] = sorted(p.name for p in real_dir.iterdir()) if real_dir.is_dir() else None
+    return out
+
+
+@pytest.fixture(autouse=True)
+def real_home_untouched():
+    before = _fingerprint()
+    yield
+    assert _fingerprint() == before, "a test modified the REAL user's client config"
+
+
+# -- sandbox factory -----------------------------------------------------------
+
+USER_HOOK = {"matcher": "Bash", "hooks": [{"type": "command", "command": "~/bin/my-guard"}]}
+CURSOR_SERVERS = {
+    "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"],
+               "env": {"GITHUB_TOKEN": "ghp_sandboxsandboxsandboxsandbox000000"}},
+    "linear": {"url": "https://mcp.linear.example/mcp"},
+    "legacy": {"type": "sse", "url": "https://old.example/sse"},
+}
+DESKTOP_SERVERS = {"fs": {"command": "npx", "args": ["-y", "server-filesystem", "/tmp"]}}
+
+
+@pytest.fixture
+def sandbox(tmp_path):
+    """A home with all three clients. Returns (home, env, platform)."""
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"model": "opus", "hooks": {"PreToolUse": [USER_HOOK]}}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (home / ".claude.json").write_text('{"numStartups": 7, "mcpServers": {}}', encoding="utf-8")
+    (home / ".cursor").mkdir()
+    (home / ".cursor" / "mcp.json").write_text(
+        json.dumps({"mcpServers": CURSOR_SERVERS}, indent=2) + "\n", encoding="utf-8"
+    )
+    desktop = home / "Library" / "Application Support" / "Claude"
+    desktop.mkdir(parents=True)
+    (desktop / "claude_desktop_config.json").write_text(
+        json.dumps({"mcpServers": DESKTOP_SERVERS}), encoding="utf-8"
+    )
+    return home, {}, "darwin"
+
+
+def snapshot(root):
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in sorted(root.rglob("*")) if p.is_file() and not p.is_symlink()
+    }
+
+
+def init(home, env, platform, **kwargs):
+    plan = build_init_plan(home, env, binary=BIN, platform=platform, **kwargs)
+    return plan, apply_plan(plan)
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# -- detection -------------------------------------------------------------------
+
+class TestDetect:
+    def test_all_three(self, sandbox):
+        home, env, platform = sandbox
+        clients = {c.name: c for c in detect_clients(home, env, platform)}
+        assert set(clients) == {"claude-code", "claude-desktop", "cursor"}
+        assert clients["claude-code"].kind == "hooks"
+        assert clients["claude-code"].path == home / ".claude" / "settings.json"
+        assert clients["cursor"].kind == "gateway"
+
+    def test_absent_clients_not_detected(self, tmp_path):
+        assert detect_clients(tmp_path, {}, "darwin") == []
+
+    def test_claude_code_dir_without_settings_is_detected(self, tmp_path):
+        (tmp_path / ".claude").mkdir()
+        [client] = detect_clients(tmp_path, {}, "darwin")
+        assert client.name == "claude-code"
+
+    def test_claude_config_dir_env_honored(self, tmp_path):
+        custom = tmp_path / "cc"
+        custom.mkdir()
+        [client] = detect_clients(tmp_path, {"CLAUDE_CONFIG_DIR": str(custom)}, "linux")
+        assert client.path == custom / "settings.json"
+
+    def test_desktop_only_on_macos(self, sandbox):
+        home, env, _ = sandbox
+        names = {c.name for c in detect_clients(home, env, "linux")}
+        assert "claude-desktop" not in names
+
+
+# -- safe writes ------------------------------------------------------------------
+
+class TestWriteJsonAtomic:
+    def test_symlink_survives_and_target_updates(self, tmp_path):
+        target = tmp_path / "dotfiles" / "mcp.json"
+        target.parent.mkdir()
+        target.write_text('{"a": 1}', encoding="utf-8")
+        link = tmp_path / "mcp.json"
+        link.symlink_to(target)
+        write_json_atomic(link, lambda d: {**d, "b": 2})
+        assert link.is_symlink()
+        assert read_json(target) == {"a": 1, "b": 2}
+
+    def test_mode_preserved_and_key_order_kept(self, tmp_path):
+        path = tmp_path / "c.json"
+        path.write_text('{"z": 1, "a": 2}', encoding="utf-8")
+        path.chmod(0o640)
+        write_json_atomic(path, lambda d: {**d, "m": 3})
+        assert stat.S_IMODE(path.stat().st_mode) == 0o640
+        assert list(read_json(path)) == ["z", "a", "m"]
+        assert path.read_text(encoding="utf-8").endswith("}\n")
+
+    def test_missing_file_created_private(self, tmp_path):
+        path = tmp_path / "settings.json"
+        write_json_atomic(path, lambda d: {**d, "hooks": {}})
+        assert read_json(path) == {"hooks": {}}
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+    def test_concurrent_change_is_retried_and_preserved(self, tmp_path):
+        path = tmp_path / "c.json"
+        path.write_text('{"a": 1}', encoding="utf-8")
+        calls = []
+
+        def racing(data):
+            calls.append(dict(data))
+            if len(calls) == 1:  # someone else writes between our read and replace
+                path.write_text('{"a": 1, "theirs": true}', encoding="utf-8")
+            return {**data, "ours": True}
+
+        write_json_atomic(path, racing)
+        assert read_json(path) == {"a": 1, "theirs": True, "ours": True}
+        assert len(calls) == 2
+
+    def test_persistent_race_gives_up_untouched(self, tmp_path):
+        path = tmp_path / "c.json"
+        path.write_text('{"n": 0}', encoding="utf-8")
+        counter = {"n": 0}
+
+        def always_racing(data):
+            counter["n"] += 1
+            path.write_text(json.dumps({"n": counter["n"]}), encoding="utf-8")
+            return {**data, "ours": True}
+
+        with pytest.raises(OnboardError, match="changed while"):
+            write_json_atomic(path, always_racing, retries=3)
+        assert "ours" not in read_json(path)
+        assert counter["n"] == 3
+
+    def test_non_json_file_is_refused_untouched(self, tmp_path):
+        path = tmp_path / "c.json"
+        path.write_text("{ not json", encoding="utf-8")
+        with pytest.raises(OnboardError, match="not valid JSON"):
+            write_json_atomic(path, lambda d: d)
+        assert path.read_text(encoding="utf-8") == "{ not json"
+
+    def test_backup_equals_original_and_is_private(self, tmp_path):
+        path = tmp_path / "mcp.json"
+        path.write_text('{"mcpServers": {"x": {"command": "y"}}}', encoding="utf-8")
+        first = backup(path, "cursor", tmp_path / "backups")
+        second = backup(path, "cursor", tmp_path / "backups")
+        assert first != second
+        for b in (first, second):
+            assert b.read_bytes() == path.read_bytes()
+            assert stat.S_IMODE(b.stat().st_mode) == 0o600
+
+
+# -- init: plan + apply --------------------------------------------------------------
+
+class TestInit:
+    def test_claude_code_gets_hooks_and_claude_json_untouched(self, sandbox):
+        home, env, platform = sandbox
+        claude_json = (home / ".claude.json").read_bytes()
+        init(home, env, platform, only="claude-code")
+        settings = read_json(home / ".claude" / "settings.json")
+        cfg = home / ".config" / "tollbooth" / "claude-code.yaml"
+        pre = settings["hooks"]["PreToolUse"]
+        assert pre[0] == USER_HOOK  # the user's hook stays first, untouched
+        assert pre[1]["hooks"][0]["command"] == f"{BIN} hook pre -c {cfg}"
+        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == (
+            f"{BIN} hook post -c {cfg}"
+        )
+        assert settings["model"] == "opus"
+        assert (home / ".claude.json").read_bytes() == claude_json
+        from tollbooth.config import load_config
+
+        config = load_config(cfg)
+        assert config.mode == "observe" and config.servers == {}
+        assert config.audit.log == str(home / ".config" / "tollbooth" / "audit.jsonl")
+        assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
+
+    def test_cursor_servers_moved_behind_gateway(self, sandbox):
+        home, env, platform = sandbox
+        original = (home / ".cursor" / "mcp.json").read_bytes()
+        plan, _ = init(home, env, platform, only="cursor")
+        cfg = home / ".config" / "tollbooth" / "cursor.yaml"
+        servers = read_json(home / ".cursor" / "mcp.json")["mcpServers"]
+        assert servers == {
+            "legacy": CURSOR_SERVERS["legacy"],
+            "tollbooth": {"command": BIN, "args": ["run", "-c", str(cfg)]},
+        }
+        from tollbooth.config import load_config
+
+        assert set(load_config(cfg).servers) == {"github", "linear"}
+        assert "not protected: legacy (SSE transport is not supported" in render_plan(plan)
+        [bak] = (home / ".config" / "tollbooth" / "backups").glob("cursor-*.json")
+        assert bak.read_bytes() == original
+
+    def test_rerun_is_idempotent(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform)
+        before = snapshot(home)
+        plan, _ = init(home, env, platform)
+        assert {c.status for c in plan.clients} == {"already"}
+        assert snapshot(home) == before
+
+    def test_existing_client_yaml_is_refused(self, sandbox):
+        home, env, platform = sandbox
+        cfg_dir = home / ".config" / "tollbooth"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "cursor.yaml").write_text("servers: {}\n", encoding="utf-8")
+        before = (home / ".cursor" / "mcp.json").read_bytes()
+        plan, _ = init(home, env, platform, only="cursor")
+        assert plan.clients[0].status == "refuse"
+        assert (cfg_dir / "cursor.yaml").read_text(encoding="utf-8") == "servers: {}\n"
+        assert (home / ".cursor" / "mcp.json").read_bytes() == before
+
+    def test_foreign_tollbooth_entry_is_refused(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {
+            "tollbooth": {"command": "something-else"}, **CURSOR_SERVERS}}), encoding="utf-8")
+        before = path.read_bytes()
+        plan, _ = init(home, env, platform, only="cursor")
+        assert plan.clients[0].status == "refuse"
+        assert path.read_bytes() == before
+
+    def test_client_with_nothing_to_gateway_is_skipped(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {
+            "legacy": CURSOR_SERVERS["legacy"],
+            "off": {"command": "x", "disabled": True}}}), encoding="utf-8")
+        before = path.read_bytes()
+        plan, _ = init(home, env, platform, only="cursor")
+        assert plan.clients[0].status == "skip"
+        assert path.read_bytes() == before
+        assert not (home / ".config" / "tollbooth" / "cursor.yaml").exists()
+
+    def test_failed_client_write_rolls_back_its_yaml(self, sandbox, monkeypatch):
+        home, env, platform = sandbox
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
+
+        def boom(*a, **k):
+            raise OnboardError("simulated")
+
+        monkeypatch.setattr(onboard, "write_json_atomic", boom)
+        with pytest.raises(OnboardError):
+            apply_plan(plan)
+        assert not (home / ".config" / "tollbooth" / "cursor.yaml").exists()
+
+    def test_install_command_runs_first_and_failure_writes_nothing(self, sandbox):
+        home, env, platform = sandbox
+        before = snapshot(home)
+        plan = build_init_plan(
+            home, env, binary=BIN, platform=platform, install_cmd=["uv", "tool", "install", "x"]
+        )
+        assert "uv tool install x" in render_plan(plan)
+
+        def failing_run(cmd, **kwargs):
+            raise OnboardError("install failed")
+
+        with pytest.raises(OnboardError):
+            apply_plan(plan, run=failing_run)
+        assert snapshot(home) == before
+
+
+# -- stable binary ------------------------------------------------------------------
+
+class FakeRun:
+    def __init__(self, outputs):
+        self.outputs = outputs
+        self.calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        import subprocess
+
+        return subprocess.CompletedProcess(cmd, 0, stdout=self.outputs[tuple(cmd[1:])], stderr="")
+
+
+class TestResolveBinary:
+    def test_uvx_environment_plans_persistent_install(self, tmp_path):
+        cache = tmp_path / "cache" / "uv"
+        prefix = cache / "archive-v0" / "abc123"
+        prefix.mkdir(parents=True)
+        run = FakeRun({("cache", "dir"): f"{cache}\n", ("tool", "dir", "--bin"): "/u/bin\n"})
+        binary, install = resolve_binary(
+            prefix=prefix, env={"UV": "/u/uv"}, version="0.4.0", run=run
+        )
+        assert binary == "/u/bin/tollbooth"
+        assert install == [
+            "/u/uv", "tool", "install", "--compile-bytecode", "mcp-tollbooth==0.4.0"
+        ]
+
+    def test_normal_install_uses_running_binary(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(onboard, "_gateway_command", lambda: "/usr/local/bin/tollbooth")
+        run = FakeRun({("cache", "dir"): f"{tmp_path / 'cache'}\n"})
+        binary, install = resolve_binary(
+            prefix=tmp_path / "venv", env={"UV": "/u/uv"}, version="0.4.0", run=run
+        )
+        assert (binary, install) == ("/usr/local/bin/tollbooth", None)
+
+    def test_uvx_without_known_version_refuses(self, tmp_path):
+        cache = tmp_path / "cache"
+        prefix = cache / "archive-v0" / "x"
+        prefix.mkdir(parents=True)
+        run = FakeRun({("cache", "dir"): f"{cache}\n"})
+        with pytest.raises(OnboardError, match="version"):
+            resolve_binary(prefix=prefix, env={"UV": "/u/uv"}, version="unknown", run=run)
+
+
+# -- uninstall -----------------------------------------------------------------------
+
+class TestUninstall:
+    def test_round_trip_restores_servers_and_keeps_user_additions(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform, only="cursor")
+        path = home / ".cursor" / "mcp.json"
+        write_json_atomic(path, lambda d: {
+            **d, "mcpServers": {**d["mcpServers"], "notes": {"command": "notes-mcp"}}})
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        servers = read_json(path)["mcpServers"]
+        assert "tollbooth" not in servers
+        assert servers == {**CURSOR_SERVERS, "notes": {"command": "notes-mcp"}}
+
+    def test_user_hooks_survive_and_hooks_restored_exactly(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".claude" / "settings.json"
+        original = read_json(path)
+        init(home, env, platform, only="claude-code")
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="claude-code"))
+        assert read_json(path) == original
+
+    def test_hooks_key_removed_when_init_created_it(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".claude" / "settings.json"
+        path.write_text('{"model": "opus"}', encoding="utf-8")
+        init(home, env, platform, only="claude-code")
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="claude-code"))
+        assert read_json(path) == {"model": "opus"}
+
+    def test_keeps_yaml_and_audit_log(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform)
+        cfg_dir = home / ".config" / "tollbooth"
+        (cfg_dir / "audit.jsonl").write_text("{}\n", encoding="utf-8")
+        plan = build_uninstall_plan(home, env, platform)
+        messages = "\n".join(apply_uninstall(plan))
+        assert (cfg_dir / "cursor.yaml").exists() and (cfg_dir / "audit.jsonl").exists()
+        assert str(cfg_dir) in messages
+
+    def test_nothing_installed(self, sandbox):
+        home, env, platform = sandbox
+        before = snapshot(home)
+        plan = build_uninstall_plan(home, env, platform)
+        assert {c.status for c in plan.clients} == {"absent"}
+        apply_uninstall(plan)
+        assert snapshot(home) == before
+
+    def test_full_round_trip_restores_every_client_file(self, sandbox):
+        home, env, platform = sandbox
+        files = [home / ".claude" / "settings.json", home / ".cursor" / "mcp.json",
+                 home / "Library/Application Support/Claude/claude_desktop_config.json"]
+        before = {f: read_json(f) for f in files}
+        init(home, env, platform)
+        apply_uninstall(build_uninstall_plan(home, env, platform))
+        assert {f: read_json(f) for f in files} == before
+
+
+class TestUninstallEdges:
+    def test_user_readded_server_keeps_their_version(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform, only="cursor")
+        path = home / ".cursor" / "mcp.json"
+        mine = {"command": "my-own-github-mcp"}
+        write_json_atomic(path, lambda d: {**d, "mcpServers": {**d["mcpServers"], "github": mine}})
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        servers = read_json(path)["mcpServers"]
+        assert servers["github"] == mine  # not clobbered by the backup's version
+        assert servers["linear"] == CURSOR_SERVERS["linear"]
+
+    def test_two_full_cycles_restore_the_original(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        original = read_json(path)
+        for _ in range(2):
+            init(home, env, platform, only="cursor")
+            apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+            (home / ".config" / "tollbooth" / "cursor.yaml").unlink()  # user cleans up
+        assert read_json(path) == original
+
+    def test_server_readded_between_plan_and_apply_is_kept(self, sandbox):
+        # The user confirms at a prompt; the file can change in between.
+        home, env, platform = sandbox
+        init(home, env, platform, only="cursor")
+        path = home / ".cursor" / "mcp.json"
+        plan = build_uninstall_plan(home, env, platform, only="cursor")
+        mine = {"command": "my-own-github-mcp"}
+        write_json_atomic(path, lambda d: {**d, "mcpServers": {**d["mcpServers"], "github": mine}})
+        apply_uninstall(plan)
+        assert read_json(path)["mcpServers"]["github"] == mine

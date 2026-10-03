@@ -435,11 +435,15 @@ def render_starter_yaml(config: GatewayConfig) -> str:
     )
 
 
-def default_config_dir() -> Path:
+def config_dir_for(home: Path, env: Mapping[str, str]) -> Path:
     """Where `tollbooth init` keeps per-client configs and the shared audit log
-    (R17/R18): `$XDG_CONFIG_HOME/tollbooth`, else `~/.config/tollbooth`."""
-    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    (R17/R18): `$XDG_CONFIG_HOME/tollbooth`, else `<home>/.config/tollbooth`."""
+    base = env.get("XDG_CONFIG_HOME") or str(home / ".config")
     return Path(base) / "tollbooth"
+
+
+def default_config_dir() -> Path:
+    return config_dir_for(Path.home(), os.environ)
 
 
 def default_audit_log() -> Path:
