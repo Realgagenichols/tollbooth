@@ -366,22 +366,35 @@ def _report_log_path(args: argparse.Namespace) -> Path:
     return default_audit_log()
 
 
-def _report_config_hint(args: argparse.Namespace, digests: tuple[str, ...]) -> str | None:
-    """Name the config(s) that need `mode: enforce`: the one given with -c, or
-    the configs in the default dir whose digest matches a session that had
-    observed findings (the log records digests, never paths)."""
+def _report_config_hint(
+    args: argparse.Namespace, digests: tuple[str, ...]
+) -> tuple[str | None, bool]:
+    """(config path(s) to name, whether to show the enforce hint at all).
+
+    With -c: that config, hinted only while it is still in observe mode — once
+    the user flips to enforce, the log's observe-era findings are history.
+    Without: configs in the default dir whose digest matches a session that had
+    observed findings (the log records digests, never paths); failing a match,
+    any config there still in observe mode. If every config there already
+    enforces, no hint. With no configs there at all, a generic hint."""
     if args.config:
-        return str(Path(args.config).resolve())
-    if not digests:
-        return None
-    matches = []
+        path = Path(args.config)
+        return str(path.resolve()), load_config(path).mode == "observe"
+    matches, observing, loadable = [], [], 0
     for candidate in sorted(default_config_dir().glob("*.yaml")):
         try:
-            if config_digest(load_config(candidate)) in digests:
-                matches.append(str(candidate))
+            config = load_config(candidate)
         except ConfigError:
             continue  # a broken config can't be the one that produced the events
-    return " and ".join(matches) or None
+        loadable += 1
+        if config.mode == "observe":
+            observing.append(str(candidate))
+            if config_digest(config) in digests:
+                matches.append(str(candidate))
+    named = matches or observing
+    if named:
+        return " and ".join(named), True
+    return None, loadable == 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -402,8 +415,10 @@ def cmd_report(args: argparse.Namespace) -> int:
         # Location-only message (path/line/seq) — never event contents.
         integrity = Integrity(ok=False, detail=str(exc))
     summary = summarize(_read_events(log_path))
-    hint = _report_config_hint(args, summary.observed_digests)
-    rendered = (render_json if args.json else render_text)(summary, integrity, hint)
+    hint, show_hint = _report_config_hint(args, summary.observed_digests)
+    rendered = (render_json if args.json else render_text)(
+        summary, integrity, hint, show_hint=show_hint
+    )
     sys.stdout.write(rendered if rendered.endswith("\n") else rendered + "\n")
     return 0 if integrity.ok else 1
 

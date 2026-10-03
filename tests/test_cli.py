@@ -814,3 +814,32 @@ class TestReportCommand:
             ("block", "no-pipe-to-shell"), ("redact", "aws-access-key"),
         }
         assert data["integrity"]["ok"] is True
+
+    # Found by running the installed binary (P53): after the user flips to
+    # enforce, the log still holds observe-era findings — the report must not
+    # keep telling them to do what they already did.
+    def test_no_enforce_hint_once_config_enforces(self, monkeypatch, capsys, tmp_path):
+        log, config = self._observe_log(tmp_path)
+        config.write_text(
+            config.read_text(encoding="utf-8").replace("mode: observe", "mode: enforce"),
+            encoding="utf-8",
+        )
+        code, out, _ = self._run(monkeypatch, capsys, "-c", str(config))
+        assert code == 0
+        assert "would have blocked" in out  # history is still reported
+        assert "mode: enforce" not in out
+
+    def test_no_enforce_hint_when_default_dir_configs_all_enforce(
+        self, monkeypatch, capsys, tmp_path
+    ):
+        home = tmp_path / "xdg"
+        tb = home / "tollbooth"
+        tb.mkdir(parents=True)
+        log, config = self._observe_log(tb)
+        config.write_text(
+            config.read_text(encoding="utf-8").replace("mode: observe", "mode: enforce"),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+        code, out, _ = self._run(monkeypatch, capsys, "--log", str(log))
+        assert "mode: enforce" not in out

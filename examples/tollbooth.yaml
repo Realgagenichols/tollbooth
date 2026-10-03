@@ -10,6 +10,10 @@
 # `default: allow` are bypassable by argument omission — pair guard rules
 # with `default: deny` (as below) or add a catch-all rule.
 
+# observe: evaluate and record everything, block/redact nothing — start here,
+# check `tollbooth report`, then switch to enforce (the default).
+# mode: observe
+
 servers:
   fs:
     command: npx
@@ -76,7 +80,7 @@ policy:
 
 # DLP runs on every call (arguments) and result. Defaults: detections in
 # requests BLOCK the call; detections in results are REDACTED in place as
-# [REDACTED:pattern-id]. Override per pattern and direction below.
+# [REDACTED-IN-TRANSIT:pattern-id]. Override per pattern and direction below.
 dlp:
   enabled: true
   overrides:

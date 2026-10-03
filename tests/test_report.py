@@ -177,3 +177,20 @@ class TestRenderJson:
             {"kind": "block", "observed": True, "id": "r", "count": 1}
         ]
         assert data["enforce_hint"]["config"] == "/c.yaml"
+
+
+class TestWindowFormatting:
+    def test_window_is_minute_precision_utc(self):
+        events = [
+            make_event(ts="2026-10-03T19:28:26.726396+00:00"),
+            make_event(ts="2026-10-03T21:05:59.1+02:00"),
+        ]
+        text = render_text(summarize(events), OK, None)
+        assert "2026-10-03 19:05 → 2026-10-03 19:28 UTC" in text
+
+    def test_hint_suppressed_when_not_needed(self):
+        events = [make_event(reason_id="r", observed="deny")]
+        text = render_text(summarize(events), OK, "/c.yaml", show_hint=False)
+        assert "mode: enforce" not in text
+        data = json.loads(render_json(summarize(events), OK, "/c.yaml", show_hint=False))
+        assert data["enforce_hint"] is None

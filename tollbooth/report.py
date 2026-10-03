@@ -10,6 +10,7 @@ never holds one (S1).
 import json
 from collections import Counter
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 
 from tollbooth.audit import _event_ts, _safe
 
@@ -155,12 +156,29 @@ def _finding_rows(findings: list[Finding]) -> list[str]:
     return [f"  {verb.ljust(verb_w)}  {fid.ljust(id_w)}  ×{n}" for verb, fid, n in rows]
 
 
+def _minute_utc(ts: str | None) -> str:
+    """`2026-10-03 19:28` (UTC) for display; the raw value, escaped, if unparseable."""
+    try:
+        parsed = datetime.fromisoformat(ts) if isinstance(ts, str) else None
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        return _safe(ts)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).strftime("%Y-%m-%d %H:%M")
+
+
 def _enforce_hint(config_hint: str | None) -> str:
     where = f"in {_safe(config_hint)}" if config_hint else "in your tollbooth config"
     return f"To enforce: set `mode: enforce` {where}, then restart your client."
 
 
-def render_text(summary: Summary, integrity: Integrity, config_hint: str | None) -> str:
+def render_text(
+    summary: Summary, integrity: Integrity, config_hint: str | None, *, show_hint: bool = True
+) -> str:
+    """show_hint=False when the producing config already enforces: the log's
+    observe-era findings are history, not a to-do."""
     lines: list[str] = []
     if integrity.ok:
         lines.append(f"Audit chain verified ({_safe(integrity.detail)}).")
@@ -171,7 +189,7 @@ def render_text(summary: Summary, integrity: Integrity, config_hint: str | None)
         lines.append("No tool calls recorded yet. Use your agent, then run `tollbooth report`.")
         return "\n".join(lines) + "\n"
 
-    window = f"{_safe(summary.first_ts)} → {_safe(summary.last_ts)}"
+    window = f"{_minute_utc(summary.first_ts)} → {_minute_utc(summary.last_ts)} UTC"
     lines.append(f"{summary.calls} tool call(s) across {summary.sessions} session(s), {window}")
     lines.append("")
     lines.append("Most-used tools:")
@@ -192,18 +210,20 @@ def render_text(summary: Summary, integrity: Integrity, config_hint: str | None)
         lines.append("Enforced:")
         lines.extend(_finding_rows(enforced))
         lines.append("")
-    if observed:
+    if observed and show_hint:
         lines.append(_enforce_hint(config_hint))
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
-def render_json(summary: Summary, integrity: Integrity, config_hint: str | None) -> str:
+def render_json(
+    summary: Summary, integrity: Integrity, config_hint: str | None, *, show_hint: bool = True
+) -> str:
     data = asdict(summary)
     data["top_tools"] = [{"tool": name, "calls": n} for name, n in summary.top_tools]
     data["integrity"] = asdict(integrity)
     data["enforce_hint"] = (
         {"config": config_hint, "set": {"mode": "enforce"}}
-        if any(f.observed for f in summary.findings)
+        if show_hint and any(f.observed for f in summary.findings)
         else None
     )
     return json.dumps(data, ensure_ascii=False)

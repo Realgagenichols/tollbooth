@@ -5,7 +5,7 @@
 <p align="center">
   <a href="#"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white"></a>
   <a href="#"><img alt="Built on MCP" src="https://img.shields.io/badge/built%20on-MCP-58A6FF"></a>
-  <a href="#development"><img alt="371 tests" src="https://img.shields.io/badge/tests-371%20passing-3FB950"></a>
+  <a href="#development"><img alt="463 tests" src="https://img.shields.io/badge/tests-463%20passing-3FB950"></a>
   <a href="#design-decisions-that-matter"><img alt="Fail-closed by default" src="https://img.shields.io/badge/default-fail--closed-F85149"></a>
   <a href="https://github.com/Realgagenichols/tollbooth/blob/main/LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-8957E5"></a>
 </p>
@@ -99,24 +99,25 @@ uvx --from mcp-tollbooth tollbooth --help
 ## Quickstart
 
 ```bash
-git clone https://github.com/Realgagenichols/tollbooth.git
-cd tollbooth
-uv sync
+uv tool install mcp-tollbooth    # or: pipx install mcp-tollbooth
 
-# 1. Write a gateway config (see examples/tollbooth.yaml) — or bootstrap one
-#    from your existing client config:
-uv run tollbooth import ~/.claude/claude_desktop_config.json   # or .mcp.json
-cp examples/tollbooth.yaml tollbooth.yaml                      # ...or by hand
+# 1. Bootstrap a gateway config from your existing client config
+#    (or start from examples/tollbooth.yaml)
+tollbooth import ~/Library/Application\ Support/Claude/claude_desktop_config.json   # or .mcp.json
 
-# 2. Check it
-uv run tollbooth validate -c tollbooth.yaml
+# 2. Start in observe mode: add `mode: observe` to tollbooth.yaml. Nothing is
+#    blocked or redacted yet — every decision is only recorded.
+tollbooth validate -c tollbooth.yaml
 
 # 3. Emit the client config block and paste it into your client's MCP config
 #    (.mcp.json, claude_desktop_config.json, ...)
-uv run tollbooth emit-config -c tollbooth.yaml
+tollbooth emit-config -c tollbooth.yaml
+
+# 4. Use your agent for a while, then see what tollbooth would have caught
+tollbooth report -c tollbooth.yaml
 ```
 
-Your client then talks to `tollbooth run -c tollbooth.yaml`, which proxies everything through the pipeline.
+Your client then talks to `tollbooth run -c tollbooth.yaml`, which proxies everything through the pipeline. When the report looks right, set `mode: enforce` (or delete the line) and restart your client.
 
 ## Upstream servers
 
@@ -213,6 +214,36 @@ dlp:
 
 Request actions: `block` (default) | `allow`. Result actions: `redact` (default) | `block` | `allow`. Unknown pattern ids or actions fail validation at startup.
 
+## Observe mode and `tollbooth report`
+
+A new control should prove itself before it's allowed to stop anything. With `mode: observe`, tollbooth runs every call and result through the full pipeline (policy, DLP, plugins) exactly as it would when enforcing, but forwards every call and returns every result **unchanged**. What it *would* have done is recorded in the audit trail:
+
+```json
+{"event": "decision", "path": "result", "server": "claude", "tool": "Read", "decision": "allow", "observed": "redact", "reason_id": "aws-access-key", "v": 3, "...": "..."}
+```
+
+`decision` always records what actually happened (the call went through), and `observed` records what enforcement would have done: `deny`, `require-approval`, `redact`, or `withhold`. Observed events never carry payloads, even with `record: full`, because those payloads are exactly the values enforcement would have stopped. Observe mode doesn't fail closed: a crashing plugin is recorded as a would-block rather than breaking your agent. The gateway logs a warning at startup, and `tollbooth validate` prints `mode=observe`, so an observing deploy can't pass for an enforcing one.
+
+`tollbooth report` turns the trail into a summary you can read in ten seconds:
+
+```console
+$ tollbooth report -c ~/.config/tollbooth/claude-code.yaml
+Audit chain verified (6 event(s), head seq=5).
+4 tool call(s) across 1 session(s), 2026-10-03 19:30 → 2026-10-03 19:30 UTC
+
+Most-used tools:
+  claude/Bash  3
+  claude/Read  1
+
+Observe mode — these were recorded, not stopped:
+  would have blocked   no-pipe-to-shell  ×1
+  would have redacted  aws-access-key    ×1
+
+To enforce: set `mode: enforce` in ~/.config/tollbooth/claude-code.yaml, then restart your client.
+```
+
+It verifies the chain first and still reports on a broken one, but says so on the first line and exits `1`. Once the config enforces, the enforce suggestion disappears and earlier observe-mode findings stay in the report as history. Findings name the rule or pattern, never a value. `--json` emits the same summary as one object. With no flags it reads the shared log at `~/.config/tollbooth/audit.jsonl` (respecting `XDG_CONFIG_HOME`).
+
 ## Audit log
 
 Point the trail at a file for one JSON event per decision:
@@ -224,7 +255,7 @@ audit:
 ```
 
 ```json
-{"event": "decision", "call_id": "2a2b0cca…", "path": "request", "server": "fs", "tool": "write_file", "decision": "deny", "reason_id": "block-writes-outside-project", "v": 2, "ts": "2026-06-12T10:00:00+00:00", "seq": 5, "prev": "df412ac5…", "session": "f32a7ae3…"}
+{"event": "decision", "call_id": "2a2b0cca…", "path": "request", "server": "fs", "tool": "write_file", "decision": "deny", "reason_id": "block-writes-outside-project", "v": 3, "ts": "2026-06-12T10:00:00+00:00", "seq": 5, "prev": "df412ac5…", "session": "f32a7ae3…"}
 ```
 
 DLP decisions are audited by pattern id, never value: a blocked request logs `"reason_id": "dlp:pan"`, a redacted result logs `"reason_id": "redacted:aws-access-key"`. Decisions made because a security check was skipped (fail-open) are tagged `fail-open:<stage>` — the trail never hides a degraded state. (`audit_log: <path>` is the pre-M3 spelling and still works.)
@@ -332,15 +363,16 @@ Stated plainly, because a security tool that overclaims is worse than one that d
 
 | Module | Responsibility |
 |--------|---------------|
-| `main` | CLI: `run`, `emit-config`, `validate`, `import`, `audit verify\|query\|replay`, `hook pre\|post`, `auth login\|status\|logout` |
+| `main` | CLI: `run`, `emit-config`, `validate`, `import`, `report`, `audit verify\|query\|replay`, `hook pre\|post`, `auth login\|status\|logout` |
 | `oauth` | OAuth for HTTP upstreams (N2): on-disk token store (0600), loopback callback, fail-closed/interactive provider |
 | `config` | Load + pydantic-validate `tollbooth.yaml`; emit/import client config |
 | `proxy` | Client-facing MCP server; tool aggregation + namespacing; routes through the pipeline |
 | `upstream` | `UpstreamTransport` interface + `StdioUpstream` / `HttpUpstream` (supervised); `build_upstream` factory |
 | `policy` | YAML rules, field matchers, first-match-wins, extensible `Decision` enum |
-| `pipeline` | Ordered interceptor chain (request + result paths); policy and DLP are interceptors |
+| `pipeline` | Ordered interceptor chain (request + result paths); policy and DLP are interceptors; observe mode decided here, once |
 | `dlp` | Secrets / PAN (Luhn) / PII patterns; overlap suppression; direction-aware actions |
 | `audit` | Hash-chained JSONL log; opt-in HMAC + payload recording; query/replay |
+| `report` | Plain-language summary of a trail: findings by rule/pattern, observed vs enforced |
 | `plugins` | Config-declared interceptor loading + fail-fast validation; documented public API |
 | `hook` | Claude Code hook adapter: stdin event → pipeline → hook decision JSON |
 
@@ -349,7 +381,7 @@ Stack: the official `mcp` Python SDK, `pydantic`, and `pyyaml` — no other runt
 ## Development
 
 ```bash
-uv run pytest          # 371 tests, incl. real-subprocess gateway + OAuth E2E
+uv run pytest          # 463 tests, incl. real-subprocess gateway + OAuth E2E
 uv run ruff check .    # lint
 ```
 
