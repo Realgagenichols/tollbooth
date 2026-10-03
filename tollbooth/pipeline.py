@@ -196,12 +196,15 @@ class Pipeline:
             return verdict
         # R16: forward the call; the trail says what enforce mode would have done.
         self._audit("request", call, Decision.ALLOW, reason, observed=str(verdict.decision))
+        # rule_name stays None: on an ALLOW it would read as the allowing rule.
+        # The would-be rule lives in the audit event and the message.
+        by = f" by {verdict.rule_name!r}" if verdict.rule_name else ""
         return PolicyResult(
             decision=Decision.ALLOW,
-            rule_name=verdict.rule_name,
+            rule_name=None,
             message=(
                 f"tollbooth: {call.server}/{call.tool} allowed (observe mode; "
-                f"would have been {verdict.decision})."
+                f"would have been {verdict.decision}{by})."
             ),
         )
 

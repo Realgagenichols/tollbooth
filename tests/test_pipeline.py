@@ -510,3 +510,103 @@ class TestObserveMode:
         ]
         assert all("content" not in e for e in events)
         assert "REDACTED" not in stream.getvalue()
+
+
+class TestObserveMatchesEnforce:
+    """P103: observe mode must reach the SAME verdict as enforce mode — compare
+    the two runs to each other, not each to a literal. Only the outcome
+    (forwarded vs stopped) and the record of it may differ."""
+
+    AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
+    # enforce (decision, reason_id) -> what observe must record (observed, reason_id)
+    _RESULT_REASON = staticmethod(lambda r: r.removeprefix("redacted:"))
+
+    def _runs(self, build, drive):
+        import io
+        import json
+
+        from tollbooth.audit import AuditLogger
+
+        out = {}
+        for observe in (False, True):
+            stream = io.StringIO()
+            pipeline = Pipeline(audit=AuditLogger(stream), observe=observe, **build())
+            drive(pipeline)
+            out[observe] = [json.loads(line) for line in stream.getvalue().splitlines()]
+        return out[False], out[True]
+
+    def _assert_same_verdicts(self, enforce, observe):
+        assert len(enforce) == len(observe) > 0  # vacuity guard (P64)
+        for e, o in zip(enforce, observe, strict=True):
+            assert o["decision"] == "allow"
+            if e["decision"] == "allow" and not str(e["reason_id"]).startswith("redacted:"):
+                assert "observed" not in o and o["reason_id"] == e["reason_id"]
+                continue
+            expected = {
+                ("request", "deny"): "deny",
+                ("request", "require-approval"): "require-approval",
+                ("result", "deny"): "withhold",
+                ("result", "allow"): "redact",
+            }[(e["path"], e["decision"])]
+            assert o["observed"] == expected
+            assert o["reason_id"] == self._RESULT_REASON(e["reason_id"])
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            {"path": "/tmp/x"},
+            {"body": f"key {AWS_KEY}"},
+            {"body": "card 4111111111111111 and key " + AWS_KEY},
+        ],
+        ids=["clean", "dlp-one", "dlp-two"],
+    )
+    @pytest.mark.parametrize(
+        "rule", [Decision.ALLOW, Decision.DENY, Decision.REQUIRE_APPROVAL],
+        ids=["allow", "deny", "approval"],
+    )
+    def test_request_path(self, args, rule):
+        from tollbooth.dlp import DlpRequestInterceptor
+
+        call = ToolCall(server="fs", tool="write", args=args)
+        enforce, observe = self._runs(
+            lambda: {"request_interceptors": [
+                StubInterceptor("rule", decision=rule), DlpRequestInterceptor(),
+            ]},
+            lambda p: p.evaluate_request(call),
+        )
+        self._assert_same_verdicts(enforce, observe)
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "plain text",
+            f"key {AWS_KEY}",
+            f"key {AWS_KEY} card 4111 1111 1111 1111",  # two patterns in one leaf
+            "-----BEGIN RSA PRIVATE KEY-----\nabc",
+        ],
+        ids=["clean", "redact", "redact-two", "block"],
+    )
+    @pytest.mark.parametrize(
+        "shape", ["text", "tree", "tree-numeric-pan"],
+    )
+    def test_result_path(self, content, shape):
+        from tollbooth.dlp import DlpResultInterceptor
+
+        def drive(p):
+            if shape == "text":
+                p.process_result(CALL, content)
+            elif shape == "tree":
+                p.process_result_tree(CALL, {"k": content, "n": [1, 2], "m": {"x": content}})
+            else:  # an unredactable numeric PAN withholds the whole tree
+                p.process_result_tree(CALL, {"k": content, "n": [1, 4111111111111111]})
+
+        enforce, observe = self._runs(
+            lambda: {"result_interceptors": [
+                DlpResultInterceptor(overrides={"private-key-pem": "block"}),
+            ]},
+            drive,
+        )
+        if not enforce:  # clean text result: neither mode audits a clean pass
+            assert observe == []
+            return
+        self._assert_same_verdicts(enforce, observe)

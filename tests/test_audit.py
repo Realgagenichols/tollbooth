@@ -924,3 +924,13 @@ class TestObservedEvents:
         versions = [e["v"] for e in query_events(log_path, session="sess")]
         assert versions == [2, 3]
         assert "allow (dlp:pan)" in replay_session(log_path, "sess")
+
+    # lessons.md: enum-like strings raise at the chokepoint, never write junk
+    def test_unknown_observed_value_raises(self):
+        with pytest.raises(ValueError, match="observed"):
+            self._observed(AuditLogger(io.StringIO()), observed="withold")
+
+    def test_observed_only_on_allow(self):
+        # R16: `decision` is what happened; an observed event was forwarded.
+        with pytest.raises(ValueError, match="allow"):
+            self._observed(AuditLogger(io.StringIO()), decision="deny")

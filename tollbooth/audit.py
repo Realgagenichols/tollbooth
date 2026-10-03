@@ -23,6 +23,7 @@ from typing import TextIO
 # done when the gateway ran in observe mode. `decision` still records what
 # actually happened (allow), so the record never disagrees with enforcement.
 SCHEMA_VERSION = 3
+OBSERVED_OUTCOMES = ("deny", "require-approval", "redact", "withhold")
 # `prev` of the first event in a file. A chain truncated back to its first
 # event still verifies — end-truncation is detected by comparing the chain
 # head reported by `verify` against an externally recorded head.
@@ -436,6 +437,16 @@ class AuditLogger:
         content: str | None = None,
         observed: str | None = None,
     ) -> None:
+        if observed is not None:
+            # Enum-like value at the trail's only writer: a typo must raise,
+            # never land in the tamper-evident log (lessons.md). And an observed
+            # event was forwarded by definition — `decision` records that.
+            if observed not in OBSERVED_OUTCOMES:
+                raise ValueError(
+                    f"unknown observed outcome {observed!r}; expected one of {OBSERVED_OUTCOMES}"
+                )
+            if decision != "allow":
+                raise ValueError(f"observed events must record decision 'allow', got {decision!r}")
         fields: dict = {
             "event": "decision",
             "call_id": call_id,
