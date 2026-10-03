@@ -16,16 +16,19 @@ import yaml
 from tollbooth.config import StdioUpstreamConfig, UpstreamConfig
 
 # (name, action, tool, field, regex, comment). Regexes are YAML single-quoted
-# below, so backslashes are literal and no single quote may appear in them.
+# below (backslashes literal; a ' is escaped as '' by the renderer).
 _RULES: tuple[tuple[str, str, str, str, str, str], ...] = (
     (
         "no-pipe-to-shell", "deny", "Bash", "command",
-        r"\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da)?sh\b",
-        "Piping a downloaded script straight into a shell.",
+        r"\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(\S*/)?(ba|z|da)?sh\b"
+        r"|\b(ba|z|da)?sh\s+-c\s+[\"']?\$\(\s*(curl|wget)\b"
+        r"|\b(ba|z|da)?sh\s+<\(\s*(curl|wget)\b",
+        "Running a downloaded script: curl|sh, sh -c \"$(curl ...)\", bash <(curl ...).",
     ),
     (
         "credential-file-read", "require-approval", "Read", "file_path",
-        r"(/\.ssh/id_[a-z0-9_]+$|/\.aws/credentials$|(^|/)\.env(\.(local|prod|production))?$"
+        r"(/\.ssh/id_[a-z0-9_]+$|/\.aws/credentials$"
+        r"|(^|/)\.env(\.(?!example$|sample$|template$)[A-Za-z0-9_-]+)?$"
         r"|/\.netrc$|/\.pgpass$|/\.docker/config\.json$|/\.kube/config$)",
         "Reading a credential file (SSH key, AWS creds, .env, ...).",
     ),
@@ -38,20 +41,23 @@ _RULES: tuple[tuple[str, str, str, str, str, str], ...] = (
     ),
     (
         "destructive-rm", "require-approval", "Bash", "command",
-        r"\brm\s+(-[a-zA-Z]*[rR][a-zA-Z]*\s+|--recursive\s+)(-[a-zA-Z]+\s+)*"
-        r"(/|~|\$HOME|/\*|~/\*)(\s|$)",
+        r"\brm\s+(-[a-zA-Z]*[rR][a-zA-Z]*\s+|--recursive\s+)(-{1,2}[a-zA-Z-]+\s+)*"
+        r"[\"']?(/|~|\$HOME)[\"']?(/\*?)?(\s|$)",
         "Recursive delete of /, ~ or $HOME.",
     ),
     (
         "force-push", "require-approval", "Bash", "command",
-        r"\bgit\s+push\b.*(\s--force\b|\s-f\b)",
+        r"\bgit\s+(-\S+(\s+[^-\s]\S*)?\s+)*push\b.*(\s--force\b|\s-f\b|\s\+\S)",
         "Rewriting remote history.",
     ),
     (
         "curl-upload", "require-approval", "Bash", "command",
-        r"\bcurl\b.*(\s(-d|--data(-binary|-raw|-urlencode)?)\s*@|\s-F\s*\S*=@"
+        # Loopback targets are excluded: posting a fixture to a local dev server
+        # is everyday testing, and a noisy first report gets tollbooth removed.
+        r"^(?!.*\b(localhost|127\.0\.0\.1)\b)"
+        r".*\bcurl\b.*(\s(-d|--data(-binary|-raw|-urlencode)?)\s*@|\s-F\s*\S*=@"
         r"|\s(-T|--upload-file)\s)",
-        "Uploading a local file with curl (a common exfiltration shape).",
+        "Uploading a local file with curl to a remote host (an exfiltration shape).",
     ),
 )
 
@@ -80,7 +86,6 @@ def _servers_block(servers: dict[str, UpstreamConfig]) -> str:
 def render_starter_config(*, servers: dict[str, UpstreamConfig], audit_log: Path) -> str:
     rules = []
     for name, action, tool, field, regex, comment in _RULES:
-        assert "'" not in regex, name  # YAML single-quoting invariant
         rules.append(
             f"    # {comment}\n"
             f"    - name: {name}\n"
@@ -89,7 +94,7 @@ def render_starter_config(*, servers: dict[str, UpstreamConfig], audit_log: Path
             f"      tool: {tool}\n"
             f"      where:\n"
             f"        {field}:\n"
-            f"          regex: '{regex}'\n"
+            f"          regex: '{regex.replace(chr(39), chr(39) * 2)}'\n"
         )
     audit = yaml.safe_dump(
         {"audit": {"log": str(audit_log), "record": "metadata"}},
