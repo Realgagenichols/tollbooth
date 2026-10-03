@@ -24,6 +24,8 @@ from tollbooth.config import (
     GatewayConfig,
     HttpUpstreamConfig,
     config_digest,
+    default_audit_log,
+    default_config_dir,
     emit_client_config,
     gateway_version,
     import_client_config,
@@ -125,6 +127,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     replay_parser.add_argument("session", help="Session id to replay")
     replay_parser.add_argument("--log", required=True, help="Path to the audit JSONL log")
+
+    report_parser = subparsers.add_parser(
+        "report", help="Summarize what tollbooth saw — and what it would have stopped"
+    )
+    source = report_parser.add_mutually_exclusive_group()
+    source.add_argument("--log", help="Audit JSONL log (default: the shared log `init` writes)")
+    source.add_argument("-c", "--config", help="Use this gateway config's audit.log")
+    report_parser.add_argument("--json", action="store_true", help="Emit one JSON object")
 
     auth_parser = subparsers.add_parser(
         "auth", help="Manage OAuth credentials for HTTP upstreams (N2)"
@@ -342,6 +352,62 @@ def cmd_audit_replay(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_log_path(args: argparse.Namespace) -> Path:
+    """--log, else the config's audit.log, else the shared default (R18)."""
+    if args.log:
+        return Path(args.log)
+    if args.config:
+        log_path = load_config(args.config).audit.log
+        if log_path is None:
+            raise ConfigError(
+                f"{args.config} has no audit.log (events go to stderr) — nothing to report on"
+            )
+        return Path(log_path)
+    return default_audit_log()
+
+
+def _report_config_hint(args: argparse.Namespace, digests: tuple[str, ...]) -> str | None:
+    """Name the config(s) that need `mode: enforce`: the one given with -c, or
+    the configs in the default dir whose digest matches a session that had
+    observed findings (the log records digests, never paths)."""
+    if args.config:
+        return str(Path(args.config).resolve())
+    if not digests:
+        return None
+    matches = []
+    for candidate in sorted(default_config_dir().glob("*.yaml")):
+        try:
+            if config_digest(load_config(candidate)) in digests:
+                matches.append(str(candidate))
+        except ConfigError:
+            continue  # a broken config can't be the one that produced the events
+    return " and ".join(matches) or None
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    from tollbooth.audit import _read_events
+    from tollbooth.report import Integrity, render_json, render_text, summarize
+
+    log_path = _report_log_path(args)
+    if not log_path.exists():
+        raise AuditError(
+            f"no audit log at {log_path} — run your agent through tollbooth first"
+        )
+    try:
+        head = verify_chain(log_path, key=audit_key_from_env())
+        integrity = Integrity(
+            ok=True, detail=f"{head.events} event(s), head seq={head.seq}"
+        )
+    except AuditError as exc:
+        # Location-only message (path/line/seq) — never event contents.
+        integrity = Integrity(ok=False, detail=str(exc))
+    summary = summarize(_read_events(log_path))
+    hint = _report_config_hint(args, summary.observed_digests)
+    rendered = (render_json if args.json else render_text)(summary, integrity, hint)
+    sys.stdout.write(rendered if rendered.endswith("\n") else rendered + "\n")
+    return 0 if integrity.ok else 1
+
+
 def _oauth_upstream(config: GatewayConfig, server: str) -> HttpUpstreamConfig:
     """Resolve an OAuth-configured HTTP upstream by name, or raise ConfigError."""
     spec = config.servers.get(server)
@@ -438,6 +504,8 @@ def main() -> None:
                 "replay": cmd_audit_replay,
             }
             code = audit_commands[args.audit_command](args)
+        elif args.command == "report":
+            code = cmd_report(args)
         elif args.command == "auth":
             auth_commands = {
                 "login": lambda a: cmd_auth_login(a.server, a.config),

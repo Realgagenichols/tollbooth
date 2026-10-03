@@ -429,6 +429,20 @@ def render_starter_yaml(config: GatewayConfig) -> str:
     )
 
 
+def default_config_dir() -> Path:
+    """Where `tollbooth init` keeps per-client configs and the shared audit log
+    (R17/R18): `$XDG_CONFIG_HOME/tollbooth`, else `~/.config/tollbooth`."""
+    import os
+
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "tollbooth"
+
+
+def default_audit_log() -> Path:
+    """The shared audit log every `init`-written config appends to."""
+    return default_config_dir() / "audit.jsonl"
+
+
 def gateway_version() -> str:
     """Version of the running gateway, for the audit session-start event (R9).
 
