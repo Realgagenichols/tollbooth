@@ -211,9 +211,9 @@ def hook_entries(binary: str, config_path: Path) -> dict[str, list[dict]]:
     return {"PreToolUse": entry("pre"), "PostToolUse": entry("post")}
 
 
-def parse_hook_command(command: object) -> tuple[str, Path] | None:
-    """(kind, config path) if `command` is a tollbooth adapter invocation as
-    `hook_entries` writes it (`<bin> hook pre|post -c <path>`), else None."""
+def parse_hook_command(command: object) -> tuple[str, Path, str] | None:
+    """(kind, config path, binary) if `command` is a tollbooth adapter
+    invocation as `hook_entries` writes it (`<bin> hook pre|post -c <path>`)."""
     if not isinstance(command, str):
         return None
     try:
@@ -227,7 +227,7 @@ def parse_hook_command(command: object) -> tuple[str, Path] | None:
         and tokens[2] in _EVENT_NAMES
         and tokens[3] == "-c"
     ):
-        return tokens[2], Path(tokens[4])
+        return tokens[2], Path(tokens[4]), tokens[0]
     return None
 
 

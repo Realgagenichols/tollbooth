@@ -438,7 +438,12 @@ def render_starter_yaml(config: GatewayConfig) -> str:
 def config_dir_for(home: Path, env: Mapping[str, str]) -> Path:
     """Where `tollbooth init` keeps per-client configs and the shared audit log
     (R17/R18): `$XDG_CONFIG_HOME/tollbooth`, else `<home>/.config/tollbooth`."""
-    base = env.get("XDG_CONFIG_HOME") or str(home / ".config")
+    # Per the XDG spec a relative value is invalid and ignored — honoring it
+    # would put secret-bearing configs in the cwd and write paths into client
+    # configs that no shell will ever expand (Cursor/Desktop spawn directly).
+    base = env.get("XDG_CONFIG_HOME") or ""
+    if not os.path.isabs(base):
+        base = str(home / ".config")
     return Path(base) / "tollbooth"
 
 

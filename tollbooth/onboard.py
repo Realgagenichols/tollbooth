@@ -16,6 +16,7 @@ Every function takes `home`/`env` explicitly so tests drive a sandbox.
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
+from tollbooth.audit import _safe
 from tollbooth.config import (
     UpstreamConfig,
     _gateway_command,
@@ -75,8 +77,12 @@ def detect_clients(
     """Clients present on this machine. Claude Code counts as present when its
     config DIRECTORY exists — a missing settings.json is created on init."""
     clients: list[Client] = []
-    claude_override = env.get("CLAUDE_CONFIG_DIR")
-    claude_dir = Path(claude_override) if claude_override else home / ".claude"
+    claude_dir = home / ".claude"
+    override = env.get("CLAUDE_CONFIG_DIR") or ""
+    if override.startswith("~/"):
+        claude_dir = home / override[2:]
+    elif os.path.isabs(override):
+        claude_dir = Path(override)
     if claude_dir.is_dir():
         clients.append(Client("claude-code", "hooks", claude_dir / "settings.json"))
     if platform == "darwin":
@@ -145,7 +151,11 @@ def write_json_atomic(
     for _ in range(retries):
         before = _read_bytes(target)
         data = transform(_load_json_object(before or b"", target))
-        payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+        except ValueError as exc:  # a non-finite number would write invalid JSON
+            raise OnboardError(f"{path} holds a number JSON can't represent") from exc
+        payload = (text + "\n").encode("utf-8")
         if exact_bytes is not None and _same_json(exact_bytes, data):
             payload = exact_bytes
         tmp = None
@@ -186,7 +196,8 @@ def backup(path: Path, client: str, backup_dir: Path) -> Path:
     if data is None:
         raise OnboardError(f"cannot back up {path}: it no longer exists")
     for n in range(100):
-        name = f"{client}-{stamp}{'' if n == 0 else f'-{n}'}.json"
+        # Fixed-width counter: names sort chronologically, ties included.
+        name = f"{client}-{stamp}-{n:02d}.json"
         dest = backup_dir / name
         try:
             fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -201,7 +212,7 @@ def backup(path: Path, client: str, backup_dir: Path) -> Path:
 
 
 def _latest_backup(client: str, backup_dir: Path) -> Path | None:
-    # Timestamp names sort chronologically; a -N suffix sorts after its base.
+    # `<client>-<stamp>-<NN>.json` sorts chronologically (fixed widths).
     candidates = sorted(backup_dir.glob(f"{client}-*.json")) if backup_dir.is_dir() else []
     return candidates[-1] if candidates else None
 
@@ -236,14 +247,26 @@ def resolve_binary(
     if cache is None:
         cache = Path(env.get("UV_CACHE_DIR") or Path.home() / ".cache" / "uv")
     if not Path(prefix).resolve().is_relative_to(cache.resolve()):
-        return _gateway_command(), None
+        binary = _gateway_command()
+        if not os.path.isabs(binary):
+            # A bare name would depend on the client's PATH (GUI apps have a
+            # minimal one) — R17 requires a stable absolute path.
+            raise OnboardError(
+                "cannot find an absolute path to the tollbooth binary; install it with "
+                "`uv tool install mcp-tollbooth` and run `tollbooth init` again"
+            )
+        return binary, None
     if not uv:
         raise OnboardError("running from the uv cache but `uv` was not found to install tollbooth")
     if version in ("", "unknown"):
         raise OnboardError("cannot determine the running tollbooth version to install")
-    out = run(
-        [uv, "tool", "dir", "--bin"], capture_output=True, text=True, check=True, env=dict(env)
-    )
+    try:
+        out = run(
+            [uv, "tool", "dir", "--bin"], capture_output=True, text=True, check=True,
+            env=dict(env),
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise OnboardError(f"`uv tool dir --bin` failed ({type(exc).__name__})") from exc
     bin_dir = Path(out.stdout.strip())
     install = [uv, "tool", "install", "--compile-bytecode", f"{DISTRIBUTION}=={version}"]
     return str(bin_dir / "tollbooth"), install
@@ -251,7 +274,7 @@ def resolve_binary(
 
 # -- init --------------------------------------------------------------------------
 
-Status = Literal["install", "already", "skip", "refuse"]
+Status = Literal["install", "already", "broken", "skip", "refuse"]
 
 
 @dataclass
@@ -286,52 +309,105 @@ class InitPlan:
     clients: list[ClientPlan]
 
 
-def _is_our_gateway_entry(entry: object, config_path: Path) -> bool:
-    return (
-        isinstance(entry, dict)
-        and isinstance(entry.get("args"), list)
-        and str(config_path) in entry["args"]
-    )
+def _gateway_target(entry: object) -> tuple[str, Path] | None:
+    """(binary, config path) of a `tollbooth` gateway entry (`run -c <path>`)."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("args"), list):
+        return None
+    args = entry["args"]
+    if len(args) == 3 and args[:2] == ["run", "-c"] and isinstance(args[2], str):
+        command = entry.get("command")
+        return (command if isinstance(command, str) else ""), Path(args[2])
+    return None
 
 
-def _hook_paths(settings: dict) -> dict[str, set[Path]]:
-    """Config paths our hook commands already point at, per hook kind."""
-    found: dict[str, set[Path]] = {"pre": set(), "post": set()}
+def _tollbooth_hooks(settings: dict) -> list[tuple[str, Path, str]]:
+    """Every tollbooth adapter hook in settings: (kind, config path, binary)."""
+    found = []
     hooks = settings.get("hooks")
-    if not isinstance(hooks, dict):
-        return found
-    for groups in hooks.values():
+    for groups in hooks.values() if isinstance(hooks, dict) else []:
         for group in groups if isinstance(groups, list) else []:
             inner = group.get("hooks") if isinstance(group, dict) else None
             for hook in inner if isinstance(inner, list) else []:
                 parsed = parse_hook_command(hook.get("command") if isinstance(hook, dict) else None)
                 if parsed:
-                    found[parsed[0]].add(parsed[1])
+                    found.append(parsed)
     return found
 
 
-def _existing_servers(config_path: Path, home: Path) -> tuple[set[str] | None, str]:
-    """(server names, "") for a loadable existing config, else (None, why)."""
+def _load_existing(config_path: Path, home: Path):
+    """(GatewayConfig, "") for a loadable existing config, else (None, why)."""
     from tollbooth.config import ConfigError, load_config
 
     try:
-        return set(load_config(config_path).servers), ""
+        return load_config(config_path), ""
     except ConfigError as exc:
         where = show(config_path, home)
         return None, f"{where} exists but can't be loaded ({exc}); fix or rename it"
 
 
+def _wiring_problem(binary: str, config_path: Path, home: Path) -> str | None:
+    """Why an already-wired client would NOT actually work, or None. A hook
+    whose config doesn't load fails closed on every tool call; a hook whose
+    binary is gone is a silent no-op — neither is "already protected"."""
+    if not (os.path.isabs(binary) and os.access(binary, os.X_OK)):
+        return f"the tollbooth binary it runs ({binary}) is missing or not executable"
+    config, why = _load_existing(config_path, home)
+    return None if config is not None else why
+
+
+# Client-side interpolation the gateway does not perform (Cursor/VS Code style).
+# tollbooth itself only expands `${NAME}` in HTTP header values.
+_CLIENT_VAR = re.compile(r"\$\{")
+_TOLLBOOTH_HEADER_VAR = re.compile(r"^\$\{[A-Za-z_]\w*\}$")
+
+
+def _uses_client_interpolation(entry: dict) -> bool:
+    for key in ("command", "url"):
+        value = entry.get(key)
+        if isinstance(value, str) and _CLIENT_VAR.search(value):
+            return True
+    for value in entry.get("args") or []:
+        if isinstance(value, str) and _CLIENT_VAR.search(value):
+            return True
+    env = entry.get("env")
+    for value in env.values() if isinstance(env, dict) else []:
+        if isinstance(value, str) and _CLIENT_VAR.search(value):
+            return True
+    headers = entry.get("headers")
+    for value in headers.values() if isinstance(headers, dict) else []:
+        if isinstance(value, str):
+            refs = re.findall(r"\$\{[^}]*\}", value)
+            if any(not _TOLLBOOTH_HEADER_VAR.match(ref) for ref in refs):
+                return True
+    return False
+
+
 def _plan_hooks_client(client: Client, config_path: Path, home: Path) -> ClientPlan:
     raw = _read_bytes(client.path)
     settings = _load_json_object(raw or b"", client.path)
-    paths = _hook_paths(settings)
-    if config_path in paths["pre"] and config_path in paths["post"]:
+    hooks = settings.get("hooks")
+    if hooks is not None and (
+        not isinstance(hooks, dict) or not all(isinstance(v, list) for v in hooks.values())
+    ):
+        # Rewriting it would drop content we don't understand.
+        return ClientPlan(
+            client, "refuse",
+            f"the hooks block in {show(client.path, home)} isn't the expected shape; "
+            "fix it or wire tollbooth by hand", config_path,
+        )
+    ours = [h for h in _tollbooth_hooks(settings) if h[1] == config_path]
+    kinds = {kind for kind, _, _ in ours}
+    if kinds == {"pre", "post"}:
+        for _, _, binary in ours:
+            problem = _wiring_problem(binary, config_path, home)
+            if problem:
+                return ClientPlan(client, "broken", problem, config_path)
         return ClientPlan(client, "already", "already protected", config_path)
     plan = ClientPlan(client, "install", "hooks on every tool call (built-in and MCP)",
                       config_path)
     if config_path.exists():
-        servers, why = _existing_servers(config_path, home)
-        if servers is None:
+        config, why = _load_existing(config_path, home)
+        if config is None:
             plan.status, plan.reason = "refuse", why
         else:
             plan.reuse_config = True  # hooks need no servers: any loadable config fits
@@ -344,11 +420,16 @@ def _plan_gateway_client(client: Client, config_path: Path, home: Path) -> Clien
     entries = entries if isinstance(entries, dict) else {}
     existing = entries.get(GATEWAY_KEY)
     if existing is not None:
-        if _is_our_gateway_entry(existing, config_path):
+        target = _gateway_target(existing)
+        if target is not None and target[1] == config_path:
+            problem = _wiring_problem(target[0], config_path, home)
+            if problem:
+                return ClientPlan(client, "broken", problem, config_path)
             return ClientPlan(client, "already", "already protected", config_path)
         return ClientPlan(
             client, "refuse",
-            f"a server named {GATEWAY_KEY!r} already exists in {client.path}", config_path,
+            f"a server named {GATEWAY_KEY!r} already exists in {show(client.path, home)} "
+            "and doesn't point at this setup", config_path,
         )
     plan = ClientPlan(client, "install", "", config_path)
     for name, entry in entries.items():
@@ -358,6 +439,10 @@ def _plan_gateway_client(client: Client, config_path: Path, home: Path) -> Clien
             plan.kept.append((name, "disabled"))
         elif entry.get("type") == "sse":
             plan.kept.append((name, "SSE transport is not supported by the gateway"))
+        elif _uses_client_interpolation(entry):
+            # The gateway would pass `${env:X}` through literally — a silent
+            # auth/launch failure. Leave it with the client, which expands it.
+            plan.kept.append((name, "uses client-side ${...} interpolation"))
         else:
             try:
                 plan.servers[name] = _route_server_entry(name, entry)
@@ -371,20 +456,27 @@ def _plan_gateway_client(client: Client, config_path: Path, home: Path) -> Clien
         return plan
     plan.reason = f"{len(plan.wrapped)} MCP server(s) move behind the gateway"
     if config_path.exists():
-        servers, why = _existing_servers(config_path, home)
-        if servers is None:
+        config, why = _load_existing(config_path, home)
+        if config is None:
             plan.status, plan.reason = "refuse", why
-        elif servers == set(plan.wrapped):
+        elif _same_servers(config.servers, plan.servers):
             plan.reuse_config = True
         else:
-            # Reusing it would silently drop tools the client has now.
+            # Reusing it would drop tools the client has now, or relaunch stale
+            # definitions (an old binary, a rotated-away token).
             plan.status = "refuse"
             plan.reason = (
-                f"{show(config_path, home)} is from an earlier setup with different servers "
-                f"({', '.join(sorted(servers)) or 'none'}) than {client.name} has now "
-                f"({', '.join(sorted(plan.wrapped))}); rename or delete it to start fresh"
+                f"{show(config_path, home)} is from an earlier setup whose servers are "
+                f"different from what {client.name} has now; rename or delete it to start fresh"
             )
     return plan
+
+
+def _same_servers(a: Mapping[str, UpstreamConfig], b: Mapping[str, UpstreamConfig]) -> bool:
+    """Same names AND same validated definitions (command, args, env, url, ...)."""
+    return set(a) == set(b) and all(
+        a[name].model_dump(mode="json") == b[name].model_dump(mode="json") for name in a
+    )
 
 
 def build_init_plan(
@@ -430,6 +522,7 @@ def render_plan(plan: InitPlan) -> str:
         lines.append(f"Install tollbooth persistently: {' '.join(plan.install_cmd)}")
     for cp in plan.clients:
         name = cp.client.name
+        wrapped = ", ".join(_safe(n) for n in cp.wrapped)
         if cp.status == "install":
             lines.append(f"{name}: {cp.reason}")
             if cp.reuse_config:
@@ -438,13 +531,18 @@ def render_plan(plan: InitPlan) -> str:
                 lines.append(f"  create  {show(cp.config_path, plan.home)}  (observe mode)")
             lines.append(f"  modify  {show(cp.client.path, plan.home)}  (backed up first)")
             if cp.wrapped:
-                lines.append(f"  protect {', '.join(cp.wrapped)}")
+                lines.append(f"  protect {wrapped}")
         else:
-            label = {"already": "already protected", "skip": "skipped", "refuse": "refused"}
+            label = {
+                "already": "already protected", "broken": "wired but broken",
+                "skip": "skipped", "refuse": "refused",
+            }
             detail = "" if cp.status == "already" else f" — {cp.reason}"
             lines.append(f"{name}: {label[cp.status]}{detail}")
         for kept, why in cp.kept:
-            lines.append(f"  not protected: {kept} ({why})")
+            # Server names come from the user's file: escape before showing them
+            # in the plan they are approving (Pattern 13).
+            lines.append(f"  not protected: {_safe(kept)} ({why})")
     if any(cp.status == "install" for cp in plan.clients):
         lines.append(f"Audit log: {show(plan.audit_log, plan.home)}")
     return "\n".join(lines) + "\n"
@@ -466,7 +564,11 @@ def _write_new_private(path: Path, text: str) -> None:
 def _add_hooks(settings: dict, binary: str, config_path: Path) -> dict:
     hooks = settings.get("hooks")
     hooks = dict(hooks) if isinstance(hooks, dict) else {}
+    present = {kind for kind, path, _ in _tollbooth_hooks(settings) if path == config_path}
     for event, groups in hook_entries(binary, config_path).items():
+        kind = "pre" if event == "PreToolUse" else "post"
+        if kind in present:
+            continue  # a partial earlier install: add only what's missing
         current = hooks.get(event)
         hooks[event] = (list(current) if isinstance(current, list) else []) + groups
     return {**settings, "hooks": hooks}
@@ -559,6 +661,14 @@ def _ours(command: object, config_dir: Path) -> bool:
     return parsed is not None and parsed[1].parent == config_dir
 
 
+def _outside_reason(paths: list[Path], config_dir: Path, home: Path) -> str:
+    where = ", ".join(sorted({show(p, home) for p in paths}))
+    return (
+        f"wired to a tollbooth config outside {show(config_dir, home)} ({where}); "
+        "set XDG_CONFIG_HOME back to what it was at init, or remove it by hand"
+    )
+
+
 def _remove_hooks(settings: dict, config_dir: Path) -> dict:
     hooks = settings.get("hooks")
     if not isinstance(hooks, dict):
@@ -605,27 +715,48 @@ def build_uninstall_plan(
             plans.append(UninstallClientPlan(client, "refuse", str(exc)))
             continue
         if client.kind == "hooks":
-            if _remove_hooks(data, config_dir) == data:
-                plans.append(UninstallClientPlan(client, "absent", "not installed"))
-            else:
+            if _remove_hooks(data, config_dir) != data:
                 plans.append(UninstallClientPlan(client, "remove", "remove tollbooth hooks"))
+                continue
+            elsewhere = [path for _, path, _ in _tollbooth_hooks(data)]
+            if elsewhere:  # e.g. XDG_CONFIG_HOME changed since init: say so, loudly
+                plans.append(UninstallClientPlan(
+                    client, "refuse", _outside_reason(elsewhere, config_dir, home)))
+            else:
+                plans.append(UninstallClientPlan(client, "absent", "not installed"))
             continue
         entries = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
-        ours = entries.get(GATEWAY_KEY)
-        if not (isinstance(ours, dict) and isinstance(ours.get("args"), list)
-                and any(str(config_dir) in str(a) for a in ours["args"])):
+        target = _gateway_target(entries.get(GATEWAY_KEY))
+        if target is None:
             plans.append(UninstallClientPlan(client, "absent", "not installed"))
+            continue
+        if target[1].parent != config_dir:
+            plans.append(UninstallClientPlan(
+                client, "refuse", _outside_reason([target[1]], config_dir, home)))
             continue
         latest = _latest_backup(client.name, config_dir / "backups")
         if latest is None:
             plans.append(UninstallClientPlan(
-                client, "refuse", f"no backup found in {config_dir / 'backups'}"))
+                client, "refuse", f"no backup found in {show(config_dir / 'backups', home)}"))
             continue
-        original = _load_json_object(latest.read_bytes(), latest).get("mcpServers")
+        config, why = _load_existing(target[1], home)
+        if config is None:
+            plans.append(UninstallClientPlan(client, "refuse", why))
+            continue
+        try:
+            original = _load_json_object(latest.read_bytes(), latest).get("mcpServers")
+        except (OSError, OnboardError) as exc:
+            plans.append(UninstallClientPlan(client, "refuse", f"cannot read backup ({exc})"))
+            continue
         original = original if isinstance(original, dict) else {}
-        restore = {k: v for k, v in original.items() if k not in entries and k != GATEWAY_KEY}
+        # Only servers init MOVED (the gateway config's) come back — never ones
+        # it left in place that the user has since deleted.
+        restore = {
+            k: original[k] for k in config.servers if k in original and k not in entries
+        }
         plans.append(UninstallClientPlan(
-            client, "remove", f"restore {', '.join(restore) or 'no servers'}", restore))
+            client, "remove", f"restore {', '.join(map(_safe, restore)) or 'no servers'}",
+            restore))
     return UninstallPlan(home=home, config_dir=config_dir, clients=plans)
 
 

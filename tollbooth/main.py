@@ -488,7 +488,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         todo = [cp for cp in plan.clients if cp.status == "install"]
         # A refused client is something the user asked for that didn't happen:
         # the run exits 1 so scripts notice, even when other clients succeed.
-        refused = any(cp.status == "refuse" for cp in plan.clients)
+        refused = any(cp.status in ("refuse", "broken") for cp in plan.clients)
         if not todo:
             print("Nothing to do.")
             return 1 if refused else 0
@@ -526,9 +526,10 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     try:
         plan = build_uninstall_plan(Path.home(), os.environ, only=args.client)
         print(render_uninstall_plan(plan), end="")
+        refused = any(cp.status == "refuse" for cp in plan.clients)
         if not any(cp.status == "remove" for cp in plan.clients):
             print("Nothing to remove.")
-            return 0
+            return 1 if refused else 0
         if args.dry_run:
             return 0
         agreed = _consent(args, "Remove tollbooth from these clients?")
@@ -544,7 +545,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         print(f"tollbooth: {exc}", file=sys.stderr)
         return 2
     print("Restart those clients so the change takes effect.")
-    return 0
+    return 1 if refused else 0
 
 
 def _oauth_upstream(config: GatewayConfig, server: str) -> HttpUpstreamConfig:

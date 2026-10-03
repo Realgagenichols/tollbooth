@@ -107,7 +107,8 @@ tollbooth init
 
 - **Claude Code:** adds `PreToolUse`/`PostToolUse` hooks to `~/.claude/settings.json`. These cover Claude's built-in tools (Bash, Read, Write, …) **and** every MCP tool. Your existing hooks are kept, and `~/.claude.json` is never touched.
 - **Claude Desktop and Cursor:** moves their MCP servers behind the tollbooth gateway. Servers it can't wrap (SSE, disabled) are left alone and listed as not protected.
-- Writes one config per client to `~/.config/tollbooth/<client>.yaml`, containing a starter policy of tripwires for risky agent behavior. All configs share one audit log, `~/.config/tollbooth/audit.jsonl`.
+- Writes one config per client to `~/.config/tollbooth/<client>.yaml`, with DLP on and all configs sharing one audit log, `~/.config/tollbooth/audit.jsonl`. The Claude Code config also gets a starter policy of tripwires for risky use of its built-in tools (piping a download into a shell, reading credential files, `rm -rf ~`, force-push, uploading files with curl). Desktop and Cursor configs start with DLP only; add rules for their MCP tools as you learn what they do.
+- Leaves alone any server that uses client-side `${...}` interpolation, because the gateway wouldn't expand it. Refuses any client whose config file it can't safely parse. Either way, nothing else is blocked: the rest of the clients are still set up.
 
 Every config starts in **observe mode**, so nothing is blocked or redacted yet. Restart your clients, use your agent as usual, and then:
 
@@ -117,7 +118,7 @@ tollbooth report
 
 When the report looks right, change `mode: observe` to `mode: enforce` in the config it names, and restart the client.
 
-Every client file is backed up (to `~/.config/tollbooth/backups/`) before it changes. `tollbooth uninstall` removes exactly what `init` added and keeps any later edits you made. `init --dry-run` previews without changing anything, `--yes` skips the prompt, and `--client <name>` limits the run to one client.
+Every client file is backed up (to `~/.config/tollbooth/backups/`) before it changes. `tollbooth uninstall` removes exactly what `init` added and keeps any later edits you made. `init --dry-run` previews without changing anything, `--yes` skips the prompt, and `--client <name>` limits the run to one client. Both commands exit `1` if any client was refused or found broken, so scripts notice.
 
 <details>
 <summary>Advanced: wire a client by hand</summary>

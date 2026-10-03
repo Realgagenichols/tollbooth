@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -27,7 +28,12 @@ from tollbooth.onboard import (
     write_json_atomic,
 )
 
-BIN = "/opt/tb/bin/tollbooth"
+# A real executable stand-in: init verifies the wired binary exists (W6).
+_BIN_DIR = tempfile.mkdtemp(prefix="tb-bin-")
+BIN = os.path.join(_BIN_DIR, "tollbooth")
+with open(BIN, "w", encoding="utf-8") as _fh:
+    _fh.write("#!/bin/sh\n")
+os.chmod(BIN, 0o755)
 
 _REAL_HOME = Path(os.path.expanduser("~"))
 _REAL_FILES = [
@@ -727,3 +733,221 @@ class TestEngineReviewFixes:
         init(home, env, platform, only="cursor")
         apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
         assert read_json(path) == second_original  # the OLDER backup lacks "new"
+
+
+class TestOpusO2Fixes:
+    """Opus O2 review: W1-W7, the surviving-mutation test gaps, cheap INFOs."""
+
+    # W1
+    def test_uninstall_does_not_resurrect_servers_init_never_moved(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        init(home, env, platform, only="cursor")
+        write_json_atomic(path, lambda d: {**d, "mcpServers": {
+            k: v for k, v in d["mcpServers"].items() if k != "legacy"}})  # user deletes it
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        assert set(read_json(path)["mcpServers"]) == {"github", "linear"}
+
+    # W2
+    def test_uninstall_with_drifted_config_dir_refuses_loudly(self, sandbox):
+        home, env, platform = sandbox
+        init(home, {"XDG_CONFIG_HOME": str(home / "xdg1")}, platform)
+        plan = build_uninstall_plan(home, {}, platform)
+        status = {c.client.name: c.status for c in plan.clients}
+        assert set(status.values()) == {"refuse"}
+        assert all("outside" in c.reason for c in plan.clients)
+
+    def test_uninstall_leaves_a_users_own_tollbooth_hook_elsewhere(self, sandbox):
+        # mutation gap `ours-parent`: only hooks pointing into OUR config dir go.
+        home, env, platform = sandbox
+        path = home / ".claude" / "settings.json"
+        own = {"matcher": "*", "hooks": [
+            {"type": "command", "command": "/opt/tollbooth hook pre -c /etc/mine.yaml"}]}
+        write_json_atomic(path, lambda d: {**d, "hooks": {
+            **d["hooks"], "PreToolUse": d["hooks"]["PreToolUse"] + [own]}})
+        init(home, env, platform, only="claude-code")
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="claude-code"))
+        assert own in read_json(path)["hooks"]["PreToolUse"]
+
+    def test_foreign_gateway_entry_with_args_is_refused(self, sandbox):
+        # mutation gap `is-our-gw`: a pre-O2 emit-config entry is not ours.
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"tollbooth": {
+            "command": BIN, "args": ["run", "-c", "/elsewhere/tollbooth.yaml"]}}}),
+            encoding="utf-8")
+        plan, _ = init(home, env, platform, only="cursor")
+        assert plan.clients[0].status == "refuse"
+
+    # W4
+    def test_reuse_refused_when_server_definitions_changed(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        init(home, env, platform, only="cursor")
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        write_json_atomic(path, lambda d: {**d, "mcpServers": {**d["mcpServers"], "github": {
+            "command": "/new/gh", "env": {"GITHUB_TOKEN": "rotated"}}}})
+        before = path.read_bytes()
+        plan, _ = init(home, env, platform, only="cursor")
+        assert plan.clients[0].status == "refuse"
+        assert "different" in plan.clients[0].reason
+        assert path.read_bytes() == before
+
+    # W5
+    @pytest.mark.parametrize("xdg", ["~/.config", "relative/dir"])
+    def test_non_absolute_xdg_config_home_is_ignored(self, sandbox, xdg):
+        home, _, platform = sandbox
+        plan = build_init_plan(home, {"XDG_CONFIG_HOME": xdg}, binary=BIN, platform=platform)
+        assert plan.config_dir == home / ".config" / "tollbooth"
+
+    def test_tilde_claude_config_dir_resolves_against_home(self, tmp_path):
+        (tmp_path / "cc").mkdir()
+        [client] = detect_clients(tmp_path, {"CLAUDE_CONFIG_DIR": "~/cc"}, "linux")
+        assert client.path == tmp_path / "cc" / "settings.json"
+
+    # W6
+    def test_broken_config_is_reported_not_already_protected(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform, only="claude-code")
+        cfg = home / ".config" / "tollbooth" / "claude-code.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8") + "bogus_key: 1\n", encoding="utf-8")
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="claude-code")
+        assert plan.clients[0].status == "broken"
+        assert "can't be loaded" in plan.clients[0].reason
+        assert "wired but broken" in render_plan(plan)
+
+    def test_missing_binary_is_reported_broken(self, sandbox, tmp_path):
+        home, env, platform = sandbox
+        gone = str(tmp_path / "gone" / "tollbooth")
+        plan = build_init_plan(home, env, binary=gone, platform=platform, only="cursor")
+        apply_plan(plan)
+        again = build_init_plan(home, env, binary=gone, platform=platform, only="cursor")
+        assert again.clients[0].status == "broken" and "binary" in again.clients[0].reason
+
+    # W7
+    @pytest.mark.parametrize("entry", [
+        {"command": "gh-mcp", "env": {"TOKEN": "${env:GITHUB_TOKEN}"}},
+        {"command": "${userHome}/bin/mcp"},
+        {"url": "https://x.example/mcp", "headers": {"A": "Bearer ${env:TOKEN}"}},
+    ])
+    def test_client_side_interpolation_is_not_wrapped(self, sandbox, entry):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"x": entry, "plain": {"command": "p"}}}),
+                        encoding="utf-8")
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
+        assert plan.clients[0].wrapped == ["plain"]
+        assert any(n == "x" and "interpolation" in why for n, why in plan.clients[0].kept)
+
+    def test_tollbooth_style_header_ref_is_still_wrapped(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"x": {
+            "url": "https://x.example/mcp", "headers": {"A": "Bearer ${TOKEN}"}}}}),
+            encoding="utf-8")
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
+        assert plan.clients[0].wrapped == ["x"]
+
+    # W3
+    def test_uninstall_cli_exits_one_on_refusal(self, sandbox, monkeypatch, capsys):
+        home, _, _ = sandbox
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(onboard, "resolve_binary", lambda **kw: (BIN, None))
+        code, _, _ = TestCli.run_cli(monkeypatch, capsys, "init", "--client", "cursor", "--yes")
+        assert code == 0
+        (home / ".config" / "tollbooth" / "backups").rename(home / "moved-backups")
+        code, out, _ = TestCli.run_cli(monkeypatch, capsys, "uninstall", "--client", "cursor",
+                                       "--yes")
+        assert code == 1 and "no backup" in out
+
+    # test gaps
+    def test_disabled_entries_are_kept_and_listed(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {
+            "off": {"command": "x", "disabled": True}, "on": {"command": "y"}}}),
+            encoding="utf-8")
+        plan, _ = init(home, env, platform, only="cursor")
+        assert plan.clients[0].kept == [("off", "disabled")]
+        assert read_json(path)["mcpServers"]["off"] == {"command": "x", "disabled": True}
+
+    def test_uninstall_backs_up_first(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform, only="cursor")
+        wired = (home / ".cursor" / "mcp.json").read_bytes()
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        [bak] = (home / ".config" / "tollbooth" / "backups").glob("uninstall.cursor-*.json")
+        assert bak.read_bytes() == wired
+
+    def test_write_never_overwrites_existing_config(self, tmp_path):
+        path = tmp_path / "c.yaml"
+        path.write_text("mine\n", encoding="utf-8")
+        with pytest.raises(OnboardError, match="refusing to overwrite"):
+            onboard._write_new_private(path, "theirs\n")
+        assert path.read_text(encoding="utf-8") == "mine\n"
+
+    def test_move_refuses_if_gateway_key_appeared(self, sandbox):
+        home, env, platform = sandbox
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
+        with pytest.raises(OnboardError, match="meanwhile"):
+            onboard._move_servers({"mcpServers": {"tollbooth": {}}}, plan.clients[0], BIN)
+
+    # INFOs
+    def test_backup_tie_break_picks_the_newest(self, tmp_path, monkeypatch):
+        path = tmp_path / "m.json"
+        path.write_text("1", encoding="utf-8")
+
+        class Frozen:
+            @staticmethod
+            def now(tz):
+                from datetime import datetime as real
+
+                return real(2026, 1, 1, tzinfo=tz)
+
+        monkeypatch.setattr(onboard, "datetime", Frozen)
+        backup(path, "c", tmp_path / "b")
+        path.write_text("2", encoding="utf-8")
+        newest = backup(path, "c", tmp_path / "b")
+        assert onboard._latest_backup("c", tmp_path / "b") == newest
+
+    def test_non_finite_number_refuses_instead_of_writing_invalid_json(self, tmp_path):
+        path = tmp_path / "c.json"
+        path.write_text('{"x": 1e400}', encoding="utf-8")
+        with pytest.raises(OnboardError):
+            write_json_atomic(path, lambda d: d)
+        assert path.read_text(encoding="utf-8") == '{"x": 1e400}'
+
+    def test_relative_binary_is_refused(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(onboard, "_gateway_command", lambda: "tollbooth")
+        run = FakeRun({("cache", "dir"): f"{tmp_path / 'cache'}\n"})
+        with pytest.raises(OnboardError, match="absolute"):
+            resolve_binary(prefix=tmp_path / "venv", env={"UV": "uv"}, version="1", run=run)
+
+    def test_plan_escapes_control_characters_in_names(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"x\x1b[2Jevil": {"command": "y"}}}),
+                        encoding="utf-8")
+        text = render_plan(build_init_plan(home, env, binary=BIN, platform=platform))
+        assert "\x1b" not in text and "\\x1b[2J" in text
+
+    def test_partial_hook_install_adds_only_the_missing_kind(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform, only="claude-code")
+        path = home / ".claude" / "settings.json"
+        write_json_atomic(path, lambda d: {**d, "hooks": {
+            k: v for k, v in d["hooks"].items() if k != "PostToolUse"}})
+        init(home, env, platform, only="claude-code")
+        hooks = read_json(path)["hooks"]
+        assert len(hooks["PreToolUse"]) == 2 and len(hooks["PostToolUse"]) == 1
+
+    def test_malformed_hooks_block_refuses_untouched(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".claude" / "settings.json"
+        path.write_text('{"hooks": {"PreToolUse": "not-a-list"}}', encoding="utf-8")
+        before = path.read_bytes()
+        plan, _ = init(home, env, platform, only="claude-code")
+        assert plan.clients[0].status == "refuse"
+        assert path.read_bytes() == before
