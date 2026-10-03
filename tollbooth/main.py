@@ -128,6 +128,19 @@ def build_parser() -> argparse.ArgumentParser:
     replay_parser.add_argument("session", help="Session id to replay")
     replay_parser.add_argument("--log", required=True, help="Path to the audit JSONL log")
 
+    for name, help_text in (
+        ("init", "Protect your installed agents: Claude Code, Claude Desktop, Cursor"),
+        ("uninstall", "Undo `tollbooth init` (keeps your configs and audit log)"),
+    ):
+        onboard_parser = subparsers.add_parser(name, help=help_text)
+        onboard_parser.add_argument(
+            "--client", choices=["claude-code", "claude-desktop", "cursor"],
+            help="Only this client",
+        )
+        consent = onboard_parser.add_mutually_exclusive_group()
+        consent.add_argument("--yes", action="store_true", help="Apply without asking")
+        consent.add_argument("--dry-run", action="store_true", help="Only show the plan")
+
     report_parser = subparsers.add_parser(
         "report", help="Summarize what tollbooth saw — and what it would have stopped"
     )
@@ -441,6 +454,89 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0 if integrity.ok else 1
 
 
+def _consent(args: argparse.Namespace, question: str) -> bool | None:
+    """True to apply; False if declined; None for a non-interactive refusal.
+    These commands edit files outside the project, so the user always sees the
+    plan first and must agree (or pass --yes)."""
+    if args.yes:
+        return True
+    if not sys.stdin.isatty():
+        print("Re-run with --yes to apply (or --dry-run to only preview).", file=sys.stderr)
+        return None
+    answer = input(f"{question} [y/N] ")
+    return answer.strip().lower() in ("y", "yes")
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    from tollbooth.onboard import (
+        OnboardError,
+        apply_plan,
+        build_init_plan,
+        render_plan,
+        resolve_binary,
+    )
+
+    try:
+        binary, install = resolve_binary(version=gateway_version())
+        plan = build_init_plan(
+            Path.home(), os.environ, binary=binary, install_cmd=install, only=args.client
+        )
+        print(render_plan(plan), end="")
+        todo = [cp for cp in plan.clients if cp.status == "install"]
+        if not todo:
+            print("Nothing to do.")
+            return 0
+        if args.dry_run:
+            return 0
+        agreed = _consent(args, "Apply these changes?")
+        if not agreed:
+            if agreed is False:
+                print("Nothing changed.")
+            return 1
+        for message in apply_plan(plan):
+            print(message)
+    except OnboardError as exc:
+        print(f"tollbooth: {exc}", file=sys.stderr)
+        return 2
+    names = ", ".join(cp.client.name for cp in todo)
+    print(
+        f"\nNext: restart {names} so the change takes effect. Everything runs in "
+        "observe mode — nothing is blocked yet.\nUse your agent for a while, then run "
+        "`tollbooth report` to see what tollbooth would have caught."
+    )
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    from tollbooth.onboard import (
+        OnboardError,
+        apply_uninstall,
+        build_uninstall_plan,
+        render_uninstall_plan,
+    )
+
+    try:
+        plan = build_uninstall_plan(Path.home(), os.environ, only=args.client)
+        print(render_uninstall_plan(plan), end="")
+        if not any(cp.status == "remove" for cp in plan.clients):
+            print("Nothing to remove.")
+            return 0
+        if args.dry_run:
+            return 0
+        agreed = _consent(args, "Remove tollbooth from these clients?")
+        if not agreed:
+            if agreed is False:
+                print("Nothing changed.")
+            return 1
+        for message in apply_uninstall(plan):
+            print(message)
+    except OnboardError as exc:
+        print(f"tollbooth: {exc}", file=sys.stderr)
+        return 2
+    print("Restart those clients so the change takes effect.")
+    return 0
+
+
 def _oauth_upstream(config: GatewayConfig, server: str) -> HttpUpstreamConfig:
     """Resolve an OAuth-configured HTTP upstream by name, or raise ConfigError."""
     spec = config.servers.get(server)
@@ -537,6 +633,10 @@ def main() -> None:
                 "replay": cmd_audit_replay,
             }
             code = audit_commands[args.audit_command](args)
+        elif args.command == "init":
+            code = cmd_init(args)
+        elif args.command == "uninstall":
+            code = cmd_uninstall(args)
         elif args.command == "report":
             code = cmd_report(args)
         elif args.command == "auth":

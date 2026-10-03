@@ -459,3 +459,82 @@ class TestUninstallEdges:
         write_json_atomic(path, lambda d: {**d, "mcpServers": {**d["mcpServers"], "github": mine}})
         apply_uninstall(plan)
         assert read_json(path)["mcpServers"]["github"] == mine
+
+
+# -- CLI (R17/R19 consent rules) --------------------------------------------------------
+
+class TestCli:
+    @pytest.fixture
+    def cli_home(self, sandbox, monkeypatch):
+        home, _, _ = sandbox
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        monkeypatch.setattr(onboard, "resolve_binary", lambda **kw: (BIN, None))
+        assert Path.home() == home  # vacuity guard: the CLI really sees the sandbox
+        return home
+
+    @staticmethod
+    def run_cli(monkeypatch, capsys, *argv, tty=False, answer=None):
+        import io as _io
+        import sys as _sys
+
+        from tollbooth.main import main
+
+        stdin = _io.StringIO()
+        stdin.isatty = lambda: tty
+        monkeypatch.setattr(_sys, "stdin", stdin)
+        if answer is not None:
+            monkeypatch.setattr("builtins.input", lambda prompt: answer)
+        monkeypatch.setattr("sys.argv", ["tollbooth", *argv])
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+        out, err = capsys.readouterr()
+        return excinfo.value.code, out, err
+
+    def test_non_tty_without_yes_previews_and_changes_nothing(self, cli_home, monkeypatch, capsys):
+        before = snapshot(cli_home)
+        code, out, err = self.run_cli(monkeypatch, capsys, "init", "--client", "cursor")
+        assert code == 1
+        assert "cursor:" in out and "--yes" in err
+        assert snapshot(cli_home) == before
+
+    def test_dry_run_changes_nothing(self, cli_home, monkeypatch, capsys):
+        before = snapshot(cli_home)
+        code, out, _ = self.run_cli(monkeypatch, capsys, "init", "--dry-run")
+        assert code == 0 and "write" in out
+        assert snapshot(cli_home) == before
+
+    def test_tty_decline_changes_nothing(self, cli_home, monkeypatch, capsys):
+        before = snapshot(cli_home)
+        code, out, _ = self.run_cli(monkeypatch, capsys, "init", "--client", "cursor",
+                                    tty=True, answer="n")
+        assert (code, "Nothing changed." in out) == (1, True)
+        assert snapshot(cli_home) == before
+
+    def test_tty_accept_applies(self, cli_home, monkeypatch, capsys):
+        code, out, _ = self.run_cli(monkeypatch, capsys, "init", "--client", "cursor",
+                                    tty=True, answer="y")
+        assert code == 0
+        assert "tollbooth" in read_json(cli_home / ".cursor" / "mcp.json")["mcpServers"]
+        assert "tollbooth report" in out
+
+    def test_yes_with_client_limits_the_run(self, cli_home, monkeypatch, capsys):
+        settings = (cli_home / ".claude" / "settings.json").read_bytes()
+        code, out, _ = self.run_cli(monkeypatch, capsys, "init", "--client", "cursor", "--yes")
+        assert code == 0
+        assert (cli_home / ".claude" / "settings.json").read_bytes() == settings
+        assert "restart cursor" in out
+
+    def test_uninstall_round_trip_via_cli(self, cli_home, monkeypatch, capsys):
+        cursor = read_json(cli_home / ".cursor" / "mcp.json")
+        self.run_cli(monkeypatch, capsys, "init", "--client", "cursor", "--yes")
+        code, out, _ = self.run_cli(monkeypatch, capsys, "uninstall", "--client", "cursor",
+                                    "--yes")
+        assert code == 0 and "tollbooth removed" in out
+        assert read_json(cli_home / ".cursor" / "mcp.json") == cursor
+
+    def test_onboard_error_exits_two(self, cli_home, monkeypatch, capsys):
+        (cli_home / ".cursor" / "mcp.json").write_text("{ broken", encoding="utf-8")
+        code, _, err = self.run_cli(monkeypatch, capsys, "init", "--client", "cursor", "--yes")
+        assert code == 2 and "not valid JSON" in err
