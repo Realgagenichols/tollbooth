@@ -13,6 +13,7 @@ transform — it removes exactly what `init` added and keeps later user edits.
 Every function takes `home`/`env` explicitly so tests drive a sandbox.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -41,6 +42,24 @@ DISTRIBUTION = "mcp-tollbooth"
 class OnboardError(Exception):
     """A user-facing init/uninstall failure. Messages carry paths and names,
     never file contents (client configs hold env-block secrets)."""
+
+
+class PartialApplyError(OnboardError):
+    """Some clients were changed before another failed: `done` says which, so
+    the user is never told "failed" about a client that is now live."""
+
+    def __init__(self, message: str, done: list[str]):
+        super().__init__(message)
+        self.done = done
+
+
+def _private_dir(path: Path) -> None:
+    """Create (or tighten) a directory holding secret-bearing files to 0700."""
+    try:
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(path, 0o700)
+    except OSError as exc:
+        raise OnboardError(f"cannot prepare {path}: {exc.strerror}") from exc
 
 
 @dataclass(frozen=True)
@@ -129,12 +148,13 @@ def write_json_atomic(
         payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         if exact_bytes is not None and _same_json(exact_bytes, data):
             payload = exact_bytes
-        mode = (
-            target.stat().st_mode & 0o7777 if before is not None else 0o600
-        )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        tmp = None
         try:
+            mode = target.stat().st_mode & 0o7777 if before is not None else 0o600
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+            )
             with os.fdopen(fd, "wb") as handle:
                 handle.write(payload)
             os.chmod(tmp, mode)
@@ -143,9 +163,14 @@ def write_json_atomic(
             os.replace(tmp, target)
             tmp = None
             return
+        except FileNotFoundError:
+            continue  # vanished mid-flight (concurrent delete): re-read and retry
+        except OSError as exc:
+            raise OnboardError(f"cannot write {path}: {exc.strerror}") from exc
         finally:
             if tmp is not None:
-                os.unlink(tmp)
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
     raise OnboardError(
         f"{path} changed while tollbooth was updating it ({retries} attempts); "
         "close the client and try again"
@@ -155,9 +180,11 @@ def write_json_atomic(
 def backup(path: Path, client: str, backup_dir: Path) -> Path:
     """Copy `path` to `backup_dir/<client>-<UTC timestamp>.json`, mode 0600
     (client configs carry env-block secrets). Never overwrites a backup."""
-    backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private_dir(backup_dir)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    data = path.resolve().read_bytes()
+    data = _read_bytes(path.resolve())
+    if data is None:
+        raise OnboardError(f"cannot back up {path}: it no longer exists")
     for n in range(100):
         name = f"{client}-{stamp}{'' if n == 0 else f'-{n}'}.json"
         dest = backup_dir / name
@@ -165,6 +192,8 @@ def backup(path: Path, client: str, backup_dir: Path) -> Path:
             fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             continue
+        except OSError as exc:
+            raise OnboardError(f"cannot back up {path}: {exc.strerror}") from exc
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
         return dest
@@ -198,7 +227,9 @@ def resolve_binary(
     cache = None
     if uv:
         try:
-            out = run([uv, "cache", "dir"], capture_output=True, text=True, check=True)
+            out = run(
+                [uv, "cache", "dir"], capture_output=True, text=True, check=True, env=dict(env)
+            )
             cache = Path(out.stdout.strip())
         except (OSError, subprocess.CalledProcessError):
             cache = None
@@ -210,7 +241,9 @@ def resolve_binary(
         raise OnboardError("running from the uv cache but `uv` was not found to install tollbooth")
     if version in ("", "unknown"):
         raise OnboardError("cannot determine the running tollbooth version to install")
-    out = run([uv, "tool", "dir", "--bin"], capture_output=True, text=True, check=True)
+    out = run(
+        [uv, "tool", "dir", "--bin"], capture_output=True, text=True, check=True, env=dict(env)
+    )
     bin_dir = Path(out.stdout.strip())
     install = [uv, "tool", "install", "--compile-bytecode", f"{DISTRIBUTION}=={version}"]
     return str(bin_dir / "tollbooth"), install
@@ -230,6 +263,9 @@ class ClientPlan:
     servers: dict[str, UpstreamConfig] = field(default_factory=dict)  # to gateway
     wrapped: list[str] = field(default_factory=list)
     kept: list[tuple[str, str]] = field(default_factory=list)  # (name, why)
+    # A config from an earlier init (uninstall keeps it) is reused, never
+    # overwritten — it may hold the user's policy edits.
+    reuse_config: bool = False
 
 
 def show(path: Path, home: Path) -> str:
@@ -274,22 +310,35 @@ def _hook_paths(settings: dict) -> dict[str, set[Path]]:
     return found
 
 
-def _plan_hooks_client(client: Client, config_path: Path) -> ClientPlan:
+def _existing_servers(config_path: Path, home: Path) -> tuple[set[str] | None, str]:
+    """(server names, "") for a loadable existing config, else (None, why)."""
+    from tollbooth.config import ConfigError, load_config
+
+    try:
+        return set(load_config(config_path).servers), ""
+    except ConfigError as exc:
+        where = show(config_path, home)
+        return None, f"{where} exists but can't be loaded ({exc}); fix or rename it"
+
+
+def _plan_hooks_client(client: Client, config_path: Path, home: Path) -> ClientPlan:
     raw = _read_bytes(client.path)
     settings = _load_json_object(raw or b"", client.path)
     paths = _hook_paths(settings)
     if config_path in paths["pre"] and config_path in paths["post"]:
         return ClientPlan(client, "already", "already protected", config_path)
-    if config_path.exists():
-        return ClientPlan(
-            client, "refuse",
-            f"{config_path} already exists; move it or run `tollbooth uninstall`", config_path,
-        )
-    return ClientPlan(client, "install", "hooks on every tool call (built-in and MCP)",
+    plan = ClientPlan(client, "install", "hooks on every tool call (built-in and MCP)",
                       config_path)
+    if config_path.exists():
+        servers, why = _existing_servers(config_path, home)
+        if servers is None:
+            plan.status, plan.reason = "refuse", why
+        else:
+            plan.reuse_config = True  # hooks need no servers: any loadable config fits
+    return plan
 
 
-def _plan_gateway_client(client: Client, config_path: Path) -> ClientPlan:
+def _plan_gateway_client(client: Client, config_path: Path, home: Path) -> ClientPlan:
     data = _load_json_object(_read_bytes(client.path) or b"", client.path)
     entries = data.get("mcpServers")
     entries = entries if isinstance(entries, dict) else {}
@@ -319,11 +368,22 @@ def _plan_gateway_client(client: Client, config_path: Path) -> ClientPlan:
             plan.wrapped.append(name)
     if not plan.wrapped:
         plan.status, plan.reason = "skip", "no MCP servers that the gateway can wrap"
-    elif config_path.exists():
-        plan.status = "refuse"
-        plan.reason = f"{config_path} already exists; move it or run `tollbooth uninstall`"
-    else:
-        plan.reason = f"{len(plan.wrapped)} MCP server(s) move behind the gateway"
+        return plan
+    plan.reason = f"{len(plan.wrapped)} MCP server(s) move behind the gateway"
+    if config_path.exists():
+        servers, why = _existing_servers(config_path, home)
+        if servers is None:
+            plan.status, plan.reason = "refuse", why
+        elif servers == set(plan.wrapped):
+            plan.reuse_config = True
+        else:
+            # Reusing it would silently drop tools the client has now.
+            plan.status = "refuse"
+            plan.reason = (
+                f"{show(config_path, home)} is from an earlier setup with different servers "
+                f"({', '.join(sorted(servers)) or 'none'}) than {client.name} has now "
+                f"({', '.join(sorted(plan.wrapped))}); rename or delete it to start fresh"
+            )
     return plan
 
 
@@ -346,7 +406,12 @@ def build_init_plan(
     for client in clients:
         config_path = config_dir / f"{client.name}.yaml"
         planner = _plan_hooks_client if client.kind == "hooks" else _plan_gateway_client
-        plans.append(planner(client, config_path))
+        try:
+            plans.append(planner(client, config_path, home))
+        except OnboardError as exc:
+            # One unreadable client file must not cost the OTHER clients
+            # their protection: refuse just this one (it is left untouched).
+            plans.append(ClientPlan(client, "refuse", str(exc), config_path))
     return InitPlan(
         home=home,
         binary=binary,
@@ -367,7 +432,10 @@ def render_plan(plan: InitPlan) -> str:
         name = cp.client.name
         if cp.status == "install":
             lines.append(f"{name}: {cp.reason}")
-            lines.append(f"  create  {show(cp.config_path, plan.home)}  (observe mode)")
+            if cp.reuse_config:
+                lines.append(f"  reuse   {show(cp.config_path, plan.home)}  (your existing config)")
+            else:
+                lines.append(f"  create  {show(cp.config_path, plan.home)}  (observe mode)")
             lines.append(f"  modify  {show(cp.client.path, plan.home)}  (backed up first)")
             if cp.wrapped:
                 lines.append(f"  protect {', '.join(cp.wrapped)}")
@@ -383,12 +451,14 @@ def render_plan(plan: InitPlan) -> str:
 
 
 def _write_new_private(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _private_dir(path.parent)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError as exc:
         # Never clobber a gateway config — it IS the security boundary.
         raise OnboardError(f"{path} already exists; refusing to overwrite it") from exc
+    except OSError as exc:
+        raise OnboardError(f"cannot create {path}: {exc.strerror}") from exc
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
 
@@ -426,29 +496,42 @@ def apply_plan(
             run(plan.install_cmd, check=True)
         except (OSError, subprocess.CalledProcessError) as exc:
             raise OnboardError(f"installing tollbooth failed ({type(exc).__name__})") from exc
-    messages = []
+    messages: list[str] = []
     backups = plan.config_dir / "backups"
     for cp in todo:
+        try:
+            _apply_client(plan, cp, backups)
+        except OnboardError as exc:
+            if messages:
+                raise PartialApplyError(f"{cp.client.name}: {exc}", messages) from exc
+            raise
+        messages.append(f"{cp.client.name}: protected")
+    return messages
+
+
+def _apply_client(plan: InitPlan, cp: ClientPlan, backups: Path) -> None:
+    """Write the gateway config (unless reused), back up, transform the client
+    file. A failure removes a config WE just created, so a re-run works."""
+    if not cp.reuse_config:
         servers = cp.servers if cp.client.kind == "gateway" else {}
         _write_new_private(
             cp.config_path, render_starter_config(servers=servers, audit_log=plan.audit_log)
         )
-        try:
-            if cp.client.path.exists():
-                backup(cp.client.path, cp.client.name, backups)
-            if cp.client.kind == "hooks":
-                write_json_atomic(
-                    cp.client.path, lambda d, cp=cp: _add_hooks(d, plan.binary, cp.config_path)
-                )
-            else:
-                write_json_atomic(
-                    cp.client.path, lambda d, cp=cp: _move_servers(d, cp, plan.binary)
-                )
-        except Exception:
+    try:
+        if cp.client.path.exists():
+            backup(cp.client.path, cp.client.name, backups)
+        if cp.client.kind == "hooks":
+            write_json_atomic(
+                cp.client.path, lambda d, cp=cp: _add_hooks(d, plan.binary, cp.config_path)
+            )
+        else:
+            write_json_atomic(
+                cp.client.path, lambda d, cp=cp: _move_servers(d, cp, plan.binary)
+            )
+    except Exception:
+        if not cp.reuse_config:  # only ever remove a config WE just created
             cp.config_path.unlink(missing_ok=True)
-            raise
-        messages.append(f"{cp.client.name}: protected")
-    return messages
+        raise
 
 
 # -- uninstall ---------------------------------------------------------------------
@@ -516,7 +599,11 @@ def build_uninstall_plan(
         clients = [c for c in clients if c.name == only]
     plans = []
     for client in clients:
-        data = _load_json_object(_read_bytes(client.path) or b"", client.path)
+        try:
+            data = _load_json_object(_read_bytes(client.path) or b"", client.path)
+        except OnboardError as exc:
+            plans.append(UninstallClientPlan(client, "refuse", str(exc)))
+            continue
         if client.kind == "hooks":
             if _remove_hooks(data, config_dir) == data:
                 plans.append(UninstallClientPlan(client, "absent", "not installed"))
@@ -556,30 +643,16 @@ def render_uninstall_plan(plan: UninstallPlan) -> str:
 
 
 def apply_uninstall(plan: UninstallPlan) -> list[str]:
-    messages = []
+    messages: list[str] = []
     for cp in plan.clients:
         if cp.status != "remove":
             continue
-        # Own prefix: must never match `<client>-*.json`, the init backups that
-        # a later uninstall restores from.
-        backup(cp.client.path, f"uninstall.{cp.client.name}", plan.config_dir / "backups")
-        # If the result matches what init backed up, restore those exact bytes.
-        latest = _latest_backup(cp.client.name, plan.config_dir / "backups")
-        original = latest.read_bytes() if latest is not None else None
-        if cp.client.kind == "hooks":
-            write_json_atomic(
-                cp.client.path, lambda d: _remove_hooks(d, plan.config_dir), exact_bytes=original
-            )
-        else:
-            def restore_servers(data: dict, cp: UninstallClientPlan = cp) -> dict:
-                entries = data.get("mcpServers")
-                entries = dict(entries) if isinstance(entries, dict) else {}
-                entries.pop(GATEWAY_KEY, None)
-                for name, entry in cp.restore.items():
-                    entries.setdefault(name, entry)
-                return {**data, "mcpServers": entries}
-
-            write_json_atomic(cp.client.path, restore_servers, exact_bytes=original)
+        try:
+            _uninstall_client(plan, cp)
+        except OnboardError as exc:
+            if messages:
+                raise PartialApplyError(f"{cp.client.name}: {exc}", messages) from exc
+            raise
         messages.append(f"{cp.client.name}: tollbooth removed")
     if messages:
         messages.append(
@@ -590,3 +663,26 @@ def apply_uninstall(plan: UninstallPlan) -> list[str]:
         messages.append("Nothing to remove.")
     return messages
 
+
+def _uninstall_client(plan: UninstallPlan, cp: UninstallClientPlan) -> None:
+    # Own prefix: must never match `<client>-*.json`, the init backups that a
+    # later uninstall restores from.
+    backup(cp.client.path, f"uninstall.{cp.client.name}", plan.config_dir / "backups")
+    # If the result matches what init backed up, restore those exact bytes.
+    latest = _latest_backup(cp.client.name, plan.config_dir / "backups")
+    original = _read_bytes(latest) if latest is not None else None
+    if cp.client.kind == "hooks":
+        write_json_atomic(
+            cp.client.path, lambda d: _remove_hooks(d, plan.config_dir), exact_bytes=original
+        )
+        return
+
+    def restore_servers(data: dict) -> dict:
+        entries = data.get("mcpServers")
+        entries = dict(entries) if isinstance(entries, dict) else {}
+        entries.pop(GATEWAY_KEY, None)
+        for name, entry in cp.restore.items():
+            entries.setdefault(name, entry)  # a server the user re-added wins
+        return {**data, "mcpServers": entries}
+
+    write_json_atomic(cp.client.path, restore_servers, exact_bytes=original)

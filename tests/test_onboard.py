@@ -263,7 +263,7 @@ class TestInit:
         assert {c.status for c in plan.clients} == {"already"}
         assert snapshot(home) == before
 
-    def test_existing_client_yaml_is_refused(self, sandbox):
+    def test_existing_yaml_with_different_servers_is_refused(self, sandbox):
         home, env, platform = sandbox
         cfg_dir = home / ".config" / "tollbooth"
         cfg_dir.mkdir(parents=True)
@@ -271,8 +271,52 @@ class TestInit:
         before = (home / ".cursor" / "mcp.json").read_bytes()
         plan, _ = init(home, env, platform, only="cursor")
         assert plan.clients[0].status == "refuse"
+        assert "rename or delete it" in plan.clients[0].reason
         assert (cfg_dir / "cursor.yaml").read_text(encoding="utf-8") == "servers: {}\n"
         assert (home / ".cursor" / "mcp.json").read_bytes() == before
+
+    def test_reinit_after_uninstall_reuses_kept_configs(self, sandbox):
+        # uninstall keeps configs (they may hold policy edits); init must then
+        # reuse them, not dead-end on "already exists".
+        home, env, platform = sandbox
+        init(home, env, platform)
+        cfg = home / ".config" / "tollbooth" / "claude-code.yaml"
+        edited = cfg.read_text(encoding="utf-8").replace("mode: observe", "mode: enforce")
+        cfg.write_text(edited, encoding="utf-8")
+        apply_uninstall(build_uninstall_plan(home, env, platform))
+        plan, _ = init(home, env, platform)
+        assert {c.client.name: (c.status, c.reuse_config) for c in plan.clients} == {
+            "claude-code": ("install", True),
+            "claude-desktop": ("install", True),
+            "cursor": ("install", True),
+        }
+        assert cfg.read_text(encoding="utf-8") == edited  # the user's edit survives
+        assert "reuse" in render_plan(plan)
+        assert "tollbooth" in read_json(home / ".cursor" / "mcp.json")["mcpServers"]
+
+    def test_failed_write_never_deletes_a_reused_config(self, sandbox, monkeypatch):
+        home, env, platform = sandbox
+        init(home, env, platform, only="cursor")
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
+        assert plan.clients[0].reuse_config
+
+        def boom(*a, **k):
+            raise OnboardError("simulated")
+
+        monkeypatch.setattr(onboard, "write_json_atomic", boom)
+        with pytest.raises(OnboardError):
+            apply_plan(plan)
+        assert (home / ".config" / "tollbooth" / "cursor.yaml").exists()
+
+    def test_unloadable_existing_config_is_refused(self, sandbox):
+        home, env, platform = sandbox
+        cfg_dir = home / ".config" / "tollbooth"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "claude-code.yaml").write_text("mode: [\n", encoding="utf-8")
+        plan, _ = init(home, env, platform, only="claude-code")
+        assert plan.clients[0].status == "refuse"
+        assert "can't be loaded" in plan.clients[0].reason
 
     def test_foreign_tollbooth_entry_is_refused(self, sandbox):
         home, env, platform = sandbox
@@ -534,10 +578,27 @@ class TestCli:
         assert code == 0 and "tollbooth removed" in out
         assert read_json(cli_home / ".cursor" / "mcp.json") == cursor
 
-    def test_onboard_error_exits_two(self, cli_home, monkeypatch, capsys):
+    def test_refused_client_exits_nonzero_but_others_apply(self, cli_home, monkeypatch, capsys):
         (cli_home / ".cursor" / "mcp.json").write_text("{ broken", encoding="utf-8")
-        code, _, err = self.run_cli(monkeypatch, capsys, "init", "--client", "cursor", "--yes")
-        assert code == 2 and "not valid JSON" in err
+        code, out, _ = self.run_cli(monkeypatch, capsys, "init", "--yes")
+        assert code == 1  # scripts must notice that a client was not protected
+        assert "cursor: refused" in out and "not valid JSON" in out
+        assert "claude-code: protected" in out
+
+    def test_partial_failure_prints_done_and_exits_two(self, cli_home, monkeypatch, capsys):
+        real = onboard.write_json_atomic
+        calls = {"n": 0}
+
+        def second_fails(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OnboardError("simulated")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(onboard, "write_json_atomic", second_fails)
+        code, out, err = self.run_cli(monkeypatch, capsys, "init", "--yes")
+        assert code == 2
+        assert "claude-code: protected" in out and "simulated" in err
 
 
 class TestPresentation:
@@ -567,3 +628,102 @@ class TestPresentation:
         text = render_plan(build_init_plan(home, env, binary=BIN, platform=platform))
         assert "~/.cursor/mcp.json" in text and "~/.config/tollbooth/cursor.yaml" in text
         assert str(home) not in text
+
+
+class TestEngineReviewFixes:
+    """Section 2-5 review: C1, W2, W3, W4, I1, I2, I3."""
+
+    def test_one_bad_client_file_does_not_block_the_others(self, sandbox):
+        home, env, platform = sandbox
+        (home / ".cursor" / "mcp.json").write_text(
+            '{\n  // a JSONC comment\n  "mcpServers": {}\n}', encoding="utf-8"
+        )
+        plan, _ = init(home, env, platform)
+        status = {c.client.name: c.status for c in plan.clients}
+        assert status == {
+            "claude-code": "install", "claude-desktop": "install", "cursor": "refuse",
+        }
+        assert "not valid JSON" in render_plan(plan)
+        assert "tollbooth" in read_json(
+            home / "Library/Application Support/Claude/claude_desktop_config.json"
+        )["mcpServers"]
+
+    def test_bad_client_file_does_not_block_uninstall_of_others(self, sandbox):
+        home, env, platform = sandbox
+        init(home, env, platform)
+        (home / ".cursor" / "mcp.json").write_text("{ broken", encoding="utf-8")
+        plan = build_uninstall_plan(home, env, platform)
+        status = {c.client.name: c.status for c in plan.clients}
+        assert status["cursor"] == "refuse" and status["claude-code"] == "remove"
+
+    def test_partial_failure_reports_what_was_done(self, sandbox, monkeypatch):
+        home, env, platform = sandbox
+        plan = build_init_plan(home, env, binary=BIN, platform=platform)
+        real = onboard.write_json_atomic
+        calls = {"n": 0}
+
+        def second_fails(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OnboardError("simulated")
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(onboard, "write_json_atomic", second_fails)
+        with pytest.raises(onboard.PartialApplyError) as excinfo:
+            apply_plan(plan)
+        assert excinfo.value.done == ["claude-code: protected"]
+
+    def test_hook_command_must_be_tollbooth(self):
+        from tollbooth.hook import parse_hook_command
+
+        assert parse_hook_command("/opt/x/tollbooth hook pre -c /c/a.yaml") is not None
+        assert parse_hook_command("/opt/x/other-tool hook pre -c /c/a.yaml") is None
+
+    def test_os_errors_become_onboard_errors(self, tmp_path, monkeypatch):
+        path = tmp_path / "c.json"
+        path.write_text("{}", encoding="utf-8")
+
+        def deny(*a, **k):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(onboard.os, "replace", deny)
+        with pytest.raises(OnboardError, match="cannot write"):
+            write_json_atomic(path, lambda d: {**d, "x": 1})
+        assert read_json(path) == {}
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["c.json"]  # no temp litter
+
+    def test_resolve_binary_passes_env_to_uv(self, tmp_path):
+        seen = []
+
+        def run(cmd, **kwargs):
+            import subprocess
+
+            seen.append(kwargs.get("env", {}).get("UV_CACHE_DIR"))
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{tmp_path}\n", stderr="")
+
+        resolve_binary(prefix=tmp_path / "x", env={"UV": "uv", "UV_CACHE_DIR": "/c"},
+                       version="1", run=run)
+        assert seen == ["/c", "/c"]  # both uv calls (cache dir, tool dir) get env
+
+    def test_existing_loose_config_dir_is_tightened(self, sandbox):
+        home, env, platform = sandbox
+        cfg_dir = home / ".config" / "tollbooth"
+        cfg_dir.mkdir(parents=True, mode=0o755)
+        cfg_dir.chmod(0o755)
+        init(home, env, platform, only="cursor")
+        assert stat.S_IMODE(cfg_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((cfg_dir / "backups").stat().st_mode) == 0o700
+
+    def test_uninstall_restores_from_the_latest_backup(self, sandbox):
+        home, env, platform = sandbox
+        path = home / ".cursor" / "mcp.json"
+        cfg = home / ".config" / "tollbooth" / "cursor.yaml"
+        init(home, env, platform, only="cursor")
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        cfg.unlink()  # start fresh: the server set is about to change
+        write_json_atomic(path, lambda d: {
+            **d, "mcpServers": {**d["mcpServers"], "new": {"command": "new-mcp"}}})
+        second_original = read_json(path)
+        init(home, env, platform, only="cursor")
+        apply_uninstall(build_uninstall_plan(home, env, platform, only="cursor"))
+        assert read_json(path) == second_original  # the OLDER backup lacks "new"

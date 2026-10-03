@@ -486,9 +486,12 @@ def cmd_init(args: argparse.Namespace) -> int:
         )
         print(render_plan(plan), end="")
         todo = [cp for cp in plan.clients if cp.status == "install"]
+        # A refused client is something the user asked for that didn't happen:
+        # the run exits 1 so scripts notice, even when other clients succeed.
+        refused = any(cp.status == "refuse" for cp in plan.clients)
         if not todo:
             print("Nothing to do.")
-            return 0
+            return 1 if refused else 0
         if args.dry_run:
             return 0
         agreed = _consent(args, "Apply these changes?")
@@ -499,6 +502,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         for message in apply_plan(plan):
             print(message)
     except OnboardError as exc:
+        for message in getattr(exc, "done", []):
+            print(message)  # these clients WERE changed — never hide that
         print(f"tollbooth: {exc}", file=sys.stderr)
         return 2
     names = ", ".join(cp.client.name for cp in todo)
@@ -507,7 +512,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         "observe mode — nothing is blocked yet.\nUse your agent for a while, then run "
         "`tollbooth report` to see what tollbooth would have caught."
     )
-    return 0
+    return 1 if refused else 0
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
@@ -534,6 +539,8 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         for message in apply_uninstall(plan):
             print(message)
     except OnboardError as exc:
+        for message in getattr(exc, "done", []):
+            print(message)
         print(f"tollbooth: {exc}", file=sys.stderr)
         return 2
     print("Restart those clients so the change takes effect.")

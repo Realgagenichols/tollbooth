@@ -220,7 +220,13 @@ def parse_hook_command(command: object) -> tuple[str, Path] | None:
         tokens = shlex.split(command)
     except ValueError:
         return None
-    if len(tokens) == 5 and tokens[1] == "hook" and tokens[2] in _EVENT_NAMES and tokens[3] == "-c":
+    if (
+        len(tokens) == 5
+        and Path(tokens[0]).name == "tollbooth"  # someone else's `hook` tool isn't ours
+        and tokens[1] == "hook"
+        and tokens[2] in _EVENT_NAMES
+        and tokens[3] == "-c"
+    ):
         return tokens[2], Path(tokens[4])
     return None
 
