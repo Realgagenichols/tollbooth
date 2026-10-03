@@ -686,3 +686,16 @@ class TestHookStartupBudget:
         # Vacuity guard (P64): the probe really ran the hook path.
         assert "tollbooth.hook" in loaded
         assert loaded & _HEAVY_MODULES == set()
+
+
+class TestValidateMode:
+    # R16: validate reports the mode, so an observe-mode deploy is visible
+    @pytest.mark.parametrize("mode", ["enforce", "observe"])
+    def test_validate_prints_mode(self, monkeypatch, capsys, tmp_path, mode):
+        config = tmp_path / "t.yaml"
+        config.write_text(f"servers: {{}}\nmode: {mode}\n", encoding="utf-8")
+        monkeypatch.setattr("sys.argv", ["tollbooth", "validate", "-c", str(config)])
+        with pytest.raises(SystemExit) as excinfo:
+            main()
+        assert excinfo.value.code == 0
+        assert f"mode={mode}" in capsys.readouterr().out

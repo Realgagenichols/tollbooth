@@ -626,3 +626,55 @@ audit_log: {audit_path}
 
     audit_text = audit_path.read_text(encoding="utf-8")
     assert "AKIAIOSFODNN7EXAMPLE" not in audit_text
+
+
+async def test_subprocess_gateway_observe_mode(tmp_path):
+    """R16 acceptance over real stdio: observe mode forwards a would-deny call,
+    returns a secret-bearing result unredacted, and records both as observed —
+    without the secret ever reaching the audit trail."""
+    audit_path = tmp_path / "audit.jsonl"
+    config_path = tmp_path / "tollbooth.yaml"
+    config_path.write_text(
+        f"""
+mode: observe
+servers:
+  echo:
+    command: {sys.executable}
+    args: ["{ECHO_SERVER}"]
+policy:
+  default: allow
+  rules:
+    - name: no-shouting
+      action: deny
+      server: echo
+      tool: shout
+audit:
+  log: {audit_path}
+  record: full
+""",
+        encoding="utf-8",
+    )
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "tollbooth.main", "run", "-c", str(config_path)]
+    )
+    async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
+        await session.initialize()
+        shouted = await session.call_tool("echo_shout", {"text": "hi"})
+        assert (shouted.isError, shouted.content[0].text) == (False, "HI")
+        leaked = await session.call_tool("echo_leak", {})
+        assert leaked.isError is False
+        assert leaked.content[0].text == "creds: AKIAIOSFODNN7EXAMPLE ok"
+
+    audit_text = audit_path.read_text()
+    decisions = [
+        e for e in map(json.loads, audit_text.splitlines()) if e.get("event") == "decision"
+    ]
+    observed = [(e["path"], e["observed"], e["reason_id"]) for e in decisions if "observed" in e]
+    # FastMCP returns the secret in both the text block and structuredContent.
+    assert observed == [
+        ("request", "deny", "no-shouting"),
+        ("result", "redact", "aws-access-key"),
+        ("result", "redact", "aws-access-key"),
+    ]
+    assert all(e["decision"] == "allow" for e in decisions)
+    assert "AKIAIOSFODNN7EXAMPLE" not in audit_text

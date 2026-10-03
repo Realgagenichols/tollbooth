@@ -171,6 +171,9 @@ def _build_pipeline(config: GatewayConfig, event: PreToolUseEvent, stack) -> Pip
         request_interceptors=request_interceptors,
         result_interceptors=result_interceptors,
         fail_open=(config.policy.failure_mode == "open"),
+        # R16: in observe mode the pipeline hands back ALLOW + original
+        # content, so handle_pre/handle_post defer (print nothing).
+        observe=(config.mode == "observe"),
         audit=audit,
     )
 

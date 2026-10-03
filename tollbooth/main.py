@@ -170,6 +170,7 @@ def build_gateway(
         request_interceptors=request_interceptors,
         result_interceptors=result_interceptors,
         fail_open=(config.policy.failure_mode == "open"),
+        observe=(config.mode == "observe"),
         audit=AuditLogger(
             audit_stream,
             key=audit_key,
@@ -200,6 +201,11 @@ async def _serve(
         await gateway.start_upstreams()
         log.info("gateway up: %d upstream(s), %d rule(s)",
                  len(config.servers), len(config.policy.rules))
+        if config.mode == "observe":
+            # R16: never let an observe-mode deploy pass for an enforcing one.
+            log.warning(
+                "observe mode: nothing is blocked or redacted — decisions are only recorded"
+            )
         # Make a misconfigured deploy visible: keyed vs unkeyed chain (key
         # itself is never logged).
         log.info(
@@ -249,8 +255,9 @@ def cmd_validate(config_path: str) -> int:
         f"on ({len(config.dlp.overrides)} override(s))" if config.dlp.enabled else "off"
     )
     print(
-        f"OK: {len(config.servers)} server(s), {len(config.policy.rules)} rule(s), "
-        f"default={config.policy.default}, failure_mode={config.policy.failure_mode}, "
+        f"OK: mode={config.mode}, {len(config.servers)} server(s), "
+        f"{len(config.policy.rules)} rule(s), default={config.policy.default}, "
+        f"failure_mode={config.policy.failure_mode}, "
         f"dlp={dlp_state}, plugins={len(config.plugins)}"
     )
     return 0
