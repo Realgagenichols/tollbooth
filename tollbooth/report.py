@@ -11,8 +11,9 @@ import json
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
-from tollbooth.audit import _event_ts, _safe
+from tollbooth.audit import OBSERVED_OUTCOMES, AuditError, _event_ts, _safe, _split_lines
 
 TOP_TOOLS = 5
 
@@ -47,6 +48,9 @@ class Finding:
 @dataclass(frozen=True)
 class Summary:
     events: int
+    # Events that couldn't be interpreted (not an object, or an `observed` value
+    # outside the schema): counted and shown, never silently dropped (P13).
+    malformed: int
     calls: int
     sessions: int
     first_ts: str | None
@@ -62,10 +66,38 @@ class Summary:
 class Integrity:
     ok: bool
     detail: str  # verify_chain head summary, or its (location-only) error
+    unparsed_lines: int = 0  # lines that weren't JSON at all (skipped)
 
 
-def _finding_ids(kind: str, reason: object) -> list[str]:
-    if not isinstance(reason, str) or not reason:
+def read_events_tolerant(path: str | Path) -> tuple[list[object], int]:
+    """Parse a JSONL log for REPORTING: unparseable lines are skipped and
+    counted instead of aborting, so a corrupted log still gets a (loud)
+    summary (R18). Integrity is judged separately by verify_chain; this reader
+    never vouches for anything. Values are never echoed (Pattern 11)."""
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise AuditError(f"cannot read audit log {path}: {exc}") from exc
+    events: list[object] = []
+    unparsed = 0
+    for line in _split_lines(text):
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            unparsed += 1
+    return events, unparsed
+
+
+def _str(event: dict, key: str) -> str | None:
+    """A field's value only if it is a string — the log is external input, and
+    a list/dict/number in a string slot must not crash or mislead (P13)."""
+    value = event.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _finding_ids(kind: str, reason: str | None) -> list[str]:
+    if not reason:
         return ["(default policy)"] if kind in ("block", "approval") else ["(unknown)"]
     if reason.startswith("interceptor-failure:"):
         return [reason]
@@ -84,26 +116,37 @@ def _finding_ids(kind: str, reason: object) -> list[str]:
 
 
 def _classify(event: dict) -> tuple[str, bool] | None:
-    """(kind, observed?) for a finding event, or None for a non-finding."""
+    """(kind, observed?) for a finding event, or None for a non-finding.
+    Callers have already rejected an `observed` outside the schema."""
     observed = event.get("observed")
-    if isinstance(observed, str):
-        kind = _OBSERVED_KINDS.get(observed)
-        return (kind, True) if kind else None
-    decision = event.get("decision")
-    reason = event.get("reason_id")
+    if observed is not None:
+        return _OBSERVED_KINDS[observed], True
+    decision = _str(event, "decision")
+    reason = _str(event, "reason_id")
     if decision == "require-approval":
         return "approval", False
     if decision == "deny":
-        return ("block", False) if event.get("path") == "request" else ("withhold", False)
-    if decision == "allow" and isinstance(reason, str) and reason.startswith("redacted:"):
+        return ("block", False) if _str(event, "path") == "request" else ("withhold", False)
+    if decision == "allow" and reason is not None and reason.startswith("redacted:"):
         return "redact", False
     return None
 
 
-def summarize(events: list[dict]) -> Summary:
-    decisions = [e for e in events if e.get("event") == "decision"]
-    requests = [e for e in decisions if e.get("path") == "request"]
-    tools = Counter(f"{e.get('server', '?')}/{e.get('tool', '?')}" for e in requests)
+def summarize(events: list[object]) -> Summary:
+    objects = [e for e in events if isinstance(e, dict)]
+    malformed = len(events) - len(objects)
+    decisions = []
+    for event in objects:
+        if event.get("event") != "decision":
+            continue
+        observed = event.get("observed")
+        if observed is not None and observed not in OBSERVED_OUTCOMES:
+            malformed += 1  # outside the schema: shown as uninterpretable, not dropped
+            continue
+        decisions.append(event)
+    events = objects
+    requests = [e for e in decisions if _str(e, "path") == "request"]
+    tools = Counter(f"{_str(e, 'server') or '?'}/{_str(e, 'tool') or '?'}" for e in requests)
     stamped = sorted(
         ((ts, e) for e in events if (ts := _event_ts(e)) is not None), key=lambda p: p[0]
     )
@@ -115,9 +158,9 @@ def summarize(events: list[dict]) -> Summary:
         if classified is None:
             continue
         kind, observed = classified
-        if observed:
-            observed_sessions.add(event.get("session"))
-        for finding_id in _finding_ids(kind, event.get("reason_id")):
+        if observed and _str(event, "session"):
+            observed_sessions.add(_str(event, "session"))
+        for finding_id in _finding_ids(kind, _str(event, "reason_id")):
             counts[(kind, observed, finding_id)] += 1
 
     findings = tuple(
@@ -133,16 +176,17 @@ def summarize(events: list[dict]) -> Summary:
             e["config_digest"]
             for e in events
             if e.get("event") == "session-start"
-            and e.get("session") in observed_sessions
+            and _str(e, "session") in observed_sessions
             and isinstance(e.get("config_digest"), str)
         }
     )
     return Summary(
         events=len(events),
+        malformed=malformed,
         calls=len(requests),
-        sessions=len({e.get("session") for e in events if e.get("session")}),
-        first_ts=stamped[0][1].get("ts") if stamped else None,
-        last_ts=stamped[-1][1].get("ts") if stamped else None,
+        sessions=len({s for e in events if (s := _str(e, "session"))}),
+        first_ts=_str(stamped[0][1], "ts") if stamped else None,
+        last_ts=_str(stamped[-1][1], "ts") if stamped else None,
         top_tools=tuple(tools.most_common(TOP_TOOLS)),
         findings=findings,
         observed_digests=tuple(digests),
@@ -185,6 +229,12 @@ def render_text(
     else:
         lines.append(f"⚠ Audit chain BROKEN — {_safe(integrity.detail)}")
         lines.append("  The summary below is built from a log that may have been altered.")
+    if integrity.unparsed_lines:
+        lines.append(f"  {integrity.unparsed_lines} line(s) could not be parsed and were skipped.")
+    if summary.malformed:
+        lines.append(
+            f"⚠ {summary.malformed} event(s) could not be interpreted and were not counted."
+        )
     if summary.calls == 0 and not summary.findings:
         lines.append("No tool calls recorded yet. Use your agent, then run `tollbooth report`.")
         return "\n".join(lines) + "\n"

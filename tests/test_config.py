@@ -413,3 +413,26 @@ class TestMode:
         message = str(excinfo.value)
         assert "mode" in message
         assert "'enforce'" in message and "'observe'" in message
+
+
+class TestReservedRuleNames:
+    # reason_id prefixes are a reserved namespace in the audit trail; a rule
+    # named into it would be misread by `report` (and by any SIEM rule).
+    @pytest.mark.parametrize(
+        "name", ["dlp:prod,staging", "fail-open:x", "interceptor-failure:y",
+                 "redacted:z", "withheld:w"],
+    )
+    def test_reserved_prefix_rejected(self, tmp_path, name):
+        text = (
+            "servers: {}\npolicy:\n  rules:\n"
+            f"    - {{name: '{name}', action: deny, server: claude, tool: Bash}}\n"
+        )
+        with pytest.raises(ConfigError, match="reserved"):
+            load_config(write_config(tmp_path, text))
+
+    def test_ordinary_names_with_colons_allowed(self, tmp_path):
+        text = (
+            "servers: {}\npolicy:\n  rules:\n"
+            "    - {name: 'team:no-rm', action: deny, server: claude, tool: Bash}\n"
+        )
+        assert load_config(write_config(tmp_path, text)).policy.rules[0].name == "team:no-rm"

@@ -393,13 +393,20 @@ def _report_config_hint(
                 matches.append(str(candidate))
     named = matches or observing
     if named:
-        return " and ".join(named), True
+        return ", ".join(named), True
     return None, loadable == 0
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    from tollbooth.audit import _read_events
-    from tollbooth.report import Integrity, render_json, render_text, summarize
+    from dataclasses import replace
+
+    from tollbooth.report import (
+        Integrity,
+        read_events_tolerant,
+        render_json,
+        render_text,
+        summarize,
+    )
 
     log_path = _report_log_path(args)
     if not log_path.exists():
@@ -414,7 +421,11 @@ def cmd_report(args: argparse.Namespace) -> int:
     except AuditError as exc:
         # Location-only message (path/line/seq) — never event contents.
         integrity = Integrity(ok=False, detail=str(exc))
-    summary = summarize(_read_events(log_path))
+    # Tolerant read: a corrupted log is exactly when the report must still
+    # speak (R18) — skipped lines are counted into the integrity section.
+    events, unparsed = read_events_tolerant(log_path)
+    integrity = replace(integrity, unparsed_lines=unparsed)
+    summary = summarize(events)
     hint, show_hint = _report_config_hint(args, summary.observed_digests)
     rendered = (render_json if args.json else render_text)(
         summary, integrity, hint, show_hint=show_hint

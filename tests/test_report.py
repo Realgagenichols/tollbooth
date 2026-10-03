@@ -172,7 +172,9 @@ class TestRenderJson:
         events = [make_event(reason_id="r", observed="deny")]
         data = json.loads(render_json(summarize(events), OK, config_hint="/c.yaml"))
         assert data["calls"] == 1
-        assert data["integrity"] == {"ok": True, "detail": "12 event(s), head seq=11"}
+        assert data["integrity"] == {
+            "ok": True, "detail": "12 event(s), head seq=11", "unparsed_lines": 0,
+        }
         assert data["findings"] == [
             {"kind": "block", "observed": True, "id": "r", "count": 1}
         ]
@@ -194,3 +196,44 @@ class TestWindowFormatting:
         assert "mode: enforce" not in text
         data = json.loads(render_json(summarize(events), OK, "/c.yaml", show_hint=False))
         assert data["enforce_hint"] is None
+
+
+class TestHostileLog:
+    """R18 + Pattern 13: a log we wrote is still external input. Tampering in
+    any shape must produce a loud report, never a crash or a silent drop."""
+
+    @pytest.mark.parametrize(
+        "field, value",
+        [("session", ["a", "list"]), ("session", {"a": 1}), ("server", ["x"]),
+         ("tool", 7), ("reason_id", 42), ("path", None), ("ts", 1)],
+    )
+    def test_wrong_typed_fields_do_not_crash(self, field, value):
+        event = make_event(decision="deny", reason_id="r")
+        event[field] = value
+        text = render_text(summarize([event, make_event()]), OK, None)
+        assert "×" in text or "Nothing flagged" in text
+
+    @pytest.mark.parametrize("observed", ["withold", True, 3, ["deny"]])
+    def test_unrecognized_observed_is_counted_as_malformed_not_dropped(self, observed):
+        events = [make_event(reason_id="r", observed=observed), make_event()]
+        summary = summarize(events)
+        assert summary.malformed == 1
+        text = render_text(summary, OK, None)
+        assert "1 event(s) could not be interpreted" in text
+
+    def test_non_dict_events_counted_as_malformed(self):
+        summary = summarize([make_event(), ["not", "an", "event"], "str", 5])
+        assert summary.malformed == 3
+        assert summary.calls == 1
+
+
+class TestReadTolerant:
+    def test_corrupt_lines_skipped_and_counted(self, tmp_path):
+        from tollbooth.report import read_events_tolerant
+
+        log = tmp_path / "a.jsonl"
+        good = json.dumps(make_event())
+        log.write_text(f"{good}\nTHIS IS NOT JSON {{{{\n{good}\n[1,2]\n", encoding="utf-8")
+        events, bad = read_events_tolerant(log)
+        assert len(events) == 3  # the JSON array line is kept for summarize to judge
+        assert bad == 1

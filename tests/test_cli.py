@@ -843,3 +843,14 @@ class TestReportCommand:
         monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
         code, out, _ = self._run(monkeypatch, capsys, "--log", str(log))
         assert "mode: enforce" not in out
+
+    def test_corrupt_line_still_summarizes_loudly(self, monkeypatch, capsys, tmp_path):
+        log, _ = self._observe_log(tmp_path)
+        lines = log.read_text(encoding="utf-8").splitlines()
+        lines.insert(1, "THIS IS NOT JSON {{{")
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        code, out, _ = self._run(monkeypatch, capsys, "--log", str(log))
+        assert code == 1
+        assert out.splitlines()[0].startswith("⚠ Audit chain BROKEN")
+        assert "1 line(s) could not be parsed" in out
+        assert "would have redacted" in out

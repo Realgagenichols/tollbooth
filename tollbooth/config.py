@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -432,8 +433,6 @@ def render_starter_yaml(config: GatewayConfig) -> str:
 def default_config_dir() -> Path:
     """Where `tollbooth init` keeps per-client configs and the shared audit log
     (R17/R18): `$XDG_CONFIG_HOME/tollbooth`, else `~/.config/tollbooth`."""
-    import os
-
     base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
     return Path(base) / "tollbooth"
 

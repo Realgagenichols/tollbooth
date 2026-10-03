@@ -52,6 +52,12 @@ class Matcher(BaseModel):
         return self
 
 
+# Audit reason_id prefixes the gateway itself writes. A rule NAMED into this
+# namespace would be indistinguishable from them in the trail (and `report`
+# would split `dlp:a,b` into two fabricated DLP findings) — so it's reserved.
+RESERVED_REASON_PREFIXES = ("dlp:", "fail-open:", "interceptor-failure:", "redacted:", "withheld:")
+
+
 class Rule(BaseModel):
     """One policy rule. `server`/`tool` accept exact names or the `*` wildcard."""
 
@@ -62,6 +68,15 @@ class Rule(BaseModel):
     server: str = "*"
     tool: str = "*"
     where: dict[str, Matcher] = {}
+
+    @model_validator(mode="after")
+    def _name_not_reserved(self) -> "Rule":
+        if self.name.startswith(RESERVED_REASON_PREFIXES):
+            raise ValueError(
+                f"rule name {self.name!r} uses a reserved audit prefix "
+                f"({', '.join(RESERVED_REASON_PREFIXES)})"
+            )
+        return self
 
 
 @dataclass(frozen=True)
