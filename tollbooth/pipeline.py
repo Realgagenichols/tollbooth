@@ -123,6 +123,11 @@ class Pipeline:
     failure handling (R4): an interceptor exception denies the call (fail-closed)
     unless fail_open=True, in which case the broken stage is skipped and logged.
     Failure logs name the interceptor and call, NEVER argument values.
+
+    observe (R16): every verdict is still computed by the same code, but a
+    non-ALLOW outcome is audited as `allow` + `observed=<would-be>` and the
+    caller gets ALLOW with the ORIGINAL input back. Decided here, once — the
+    proxy and hook adapter have no observe branch that could drift (D1).
     """
 
     def __init__(
@@ -131,11 +136,13 @@ class Pipeline:
         result_interceptors: list[ResultInterceptor] | None = None,
         fail_open: bool = False,
         audit: AuditLogger | None = None,
+        observe: bool = False,
     ):
         self.request_interceptors = request_interceptors or []
         self.result_interceptors = result_interceptors or []
         self.fail_open = fail_open
         self.audit = audit
+        self.observe = observe
 
     def _audit(
         self,
@@ -146,6 +153,7 @@ class Pipeline:
         *,
         args: dict | None = None,
         content: str | None = None,
+        observed: str | None = None,
     ):
         if self.audit is not None:
             self.audit.decision(
@@ -157,6 +165,7 @@ class Pipeline:
                 call_id=call.call_id or None,
                 args=args,
                 content=content,
+                observed=observed,
             )
 
     def _on_failure(self, stage_name: str, call: ToolCall, exc: Exception) -> bool:
@@ -176,6 +185,30 @@ class Pipeline:
         return self.fail_open
 
     def evaluate_request(self, call: ToolCall) -> PolicyResult:
+        verdict, reason = self._decide_request(call)
+        if verdict.decision is Decision.ALLOW:
+            # Post-enforcement payload (R10): these args are what the upstream
+            # will receive; the logger drops them unless record="full".
+            self._audit("request", call, Decision.ALLOW, reason, args=call.args)
+            return verdict
+        if not self.observe:
+            self._audit("request", call, verdict.decision, reason)
+            return verdict
+        # R16: forward the call; the trail says what enforce mode would have done.
+        self._audit("request", call, Decision.ALLOW, reason, observed=str(verdict.decision))
+        return PolicyResult(
+            decision=Decision.ALLOW,
+            rule_name=verdict.rule_name,
+            message=(
+                f"tollbooth: {call.server}/{call.tool} allowed (observe mode; "
+                f"would have been {verdict.decision})."
+            ),
+        )
+
+    def _decide_request(self, call: ToolCall) -> tuple[PolicyResult, str | None]:
+        """Run the request chain WITHOUT auditing. Returns the enforce-mode
+        verdict and the audit reason_id for it (rule name, fail-open marker, or
+        interceptor-failure marker); evaluate_request owns the one audit event."""
         allow_reasons: list[str] = []  # naming allows, in chain order (for audit)
         skipped: list[str] = []  # stages skipped by fail-open — must reach the audit trail
         for interceptor in self.request_interceptors:
@@ -185,9 +218,6 @@ class Pipeline:
                 if self._on_failure(interceptor.name, call, exc):
                     skipped.append(interceptor.name)
                     continue
-                self._audit(
-                    "request", call, Decision.DENY, f"interceptor-failure:{interceptor.name}"
-                )
                 return PolicyResult(
                     decision=Decision.DENY,
                     rule_name=None,
@@ -195,10 +225,9 @@ class Pipeline:
                         f"tollbooth: {call.server}/{call.tool} denied — security check "
                         f"{interceptor.name!r} failed and the gateway is fail-closed."
                     ),
-                )
+                ), f"interceptor-failure:{interceptor.name}"
             if result.decision is not Decision.ALLOW:
-                self._audit("request", call, result.decision, result.rule_name)
-                return result
+                return result, result.rule_name
             if result.rule_name is not None:
                 allow_reasons.append(result.rule_name)
         # Interceptor names are collision-checked at load, so the joined
@@ -207,14 +236,11 @@ class Pipeline:
         # A degraded (fail-open) allow outranks the rule names in the audit
         # trail: an auditor must be able to see that checks were skipped.
         reason = f"fail-open:{','.join(skipped)}" if skipped else allowed_by
-        # Post-enforcement payload (R10): these args are what the upstream
-        # will receive; the logger drops them unless record="full".
-        self._audit("request", call, Decision.ALLOW, reason, args=call.args)
         return PolicyResult(
             decision=Decision.ALLOW,
             rule_name=allowed_by,
             message=f"tollbooth: {call.server}/{call.tool} allowed.",
-        )
+        ), reason
 
     def _run_result_chain(
         self, call: ToolCall, content: str
@@ -254,9 +280,15 @@ class Pipeline:
         return content, transformed, skipped
 
     def process_result(self, call: ToolCall, content: str) -> ResultVerdict:
+        original = content
         try:
             content, transformed, skipped = self._run_result_chain(call, content)
         except _ResultWithheld as withheld:
+            if self.observe:  # R16: hand back the original; record the would-be withhold
+                self._audit(
+                    "result", call, Decision.ALLOW, withheld.reason_id, observed="withhold"
+                )
+                return ResultVerdict(decision=Decision.ALLOW, content=original, message="ok")
             self._audit("result", call, Decision.DENY, withheld.reason_id)
             return ResultVerdict(
                 decision=Decision.DENY, content=None, message=withheld.message
@@ -265,11 +297,21 @@ class Pipeline:
         # content edits are — an auditor must see skipped checks and redactions.
         # Full mode (R10) audits clean passes too: replay needs every result,
         # and this content is post-enforcement (it's what the client receives).
+        # In observe mode a transformed result goes back ORIGINAL, so no event
+        # may record the transformed text as what crossed the boundary (R16).
+        observed_edit = self.observe and bool(transformed)
         if skipped:
             self._audit(
                 "result", call, Decision.ALLOW, f"fail-open:{','.join(skipped)}",
-                content=content,
+                content=None if observed_edit else content,
             )
+        if observed_edit:
+            # R16: nothing was redacted, so the reason is the bare pattern ids —
+            # `redacted:` would claim an edit that never happened.
+            self._audit(
+                "result", call, Decision.ALLOW, ",".join(transformed), observed="redact"
+            )
+            return ResultVerdict(decision=Decision.ALLOW, content=original, message="ok")
         if transformed:
             self._audit(
                 "result", call, Decision.ALLOW, f"redacted:{','.join(transformed)}",
@@ -345,8 +387,21 @@ class Pipeline:
         try:
             new_tree = walk(tree)
         except _ResultWithheld as withheld:
+            if self.observe:  # R16: hand back the original; record the would-be withhold
+                self._audit(
+                    "result", call, Decision.ALLOW, withheld.reason_id, observed="withhold"
+                )
+                return TreeVerdict(decision=Decision.ALLOW, tree=tree, message="ok")
             self._audit("result", call, Decision.DENY, withheld.reason_id)
             return TreeVerdict(decision=Decision.DENY, tree=None, message=withheld.message)
+        if reasons and self.observe:
+            # R16: the ORIGINAL tree goes back untouched, so no event records
+            # the redacted tree as what crossed the boundary (and the observed
+            # event never records content at all — see AuditLogger).
+            if skips:
+                self._audit("result", call, Decision.ALLOW, f"fail-open:{','.join(skips)}")
+            self._audit("result", call, Decision.ALLOW, ",".join(reasons), observed="redact")
+            return TreeVerdict(decision=Decision.ALLOW, tree=tree, message="ok")
         # One audit event for the whole structured result — the walk decided
         # once, so it records once. Content (full mode only) is the redacted tree.
         dumped = json.dumps(new_tree, ensure_ascii=False, default=str)

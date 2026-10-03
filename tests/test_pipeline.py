@@ -321,3 +321,192 @@ def test_policy_interceptor_integrates(tmp_path):
     assert denied.rule_name == "no-etc"
     allowed = pipeline.evaluate_request(CALL)
     assert allowed.decision is Decision.ALLOW
+
+
+class TestObserveMode:
+    """R16: observe mode evaluates everything, blocks/modifies nothing, and
+    records what enforce mode would have done — in ONE place (the pipeline)."""
+
+    AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
+
+    def _pipeline(self, stream, **kwargs):
+        from tollbooth.audit import AuditLogger
+
+        record = kwargs.pop("record", "metadata")
+        return Pipeline(audit=AuditLogger(stream, record=record), observe=True, **kwargs)
+
+    @staticmethod
+    def _events(stream):
+        import json
+
+        return [json.loads(line) for line in stream.getvalue().splitlines()]
+
+    # -- request path -------------------------------------------------------
+
+    @pytest.mark.parametrize(
+        "decision", [Decision.DENY, Decision.REQUIRE_APPROVAL], ids=["deny", "approval"]
+    )
+    def test_policy_verdict_is_forwarded_and_observed(self, decision):
+        import io
+
+        stream = io.StringIO()
+        rule = StubInterceptor("no-shell", decision=decision)
+        result = self._pipeline(stream, request_interceptors=[rule]).evaluate_request(CALL)
+        assert result.decision is Decision.ALLOW
+        [event] = self._events(stream)
+        assert (event["decision"], event["observed"], event["reason_id"]) == (
+            "allow", str(decision), "no-shell"
+        )
+
+    def test_dlp_request_block_is_forwarded_and_never_recorded(self):
+        import io
+
+        from tollbooth.dlp import DlpRequestInterceptor
+
+        stream = io.StringIO()
+        call = ToolCall(server="gh", tool="create_issue", args={"body": f"key {self.AWS_KEY}"})
+        pipeline = self._pipeline(
+            stream, request_interceptors=[DlpRequestInterceptor()], record="full"
+        )
+        assert pipeline.evaluate_request(call).decision is Decision.ALLOW
+        [event] = self._events(stream)
+        assert (event["observed"], event["reason_id"]) == ("deny", "dlp:aws-access-key")
+        assert "args" not in event
+        assert self.AWS_KEY not in stream.getvalue()
+
+    def test_interceptor_failure_fail_closed_is_forwarded_and_observed(self):
+        import io
+
+        stream = io.StringIO()
+        broken = StubInterceptor("flaky-plugin", error=RuntimeError("boom"))
+        after = StubInterceptor("after")
+        pipeline = self._pipeline(stream, request_interceptors=[broken, after])
+        assert pipeline.evaluate_request(CALL).decision is Decision.ALLOW
+        [event] = self._events(stream)
+        assert (event["observed"], event["reason_id"]) == (
+            "deny", "interceptor-failure:flaky-plugin"
+        )
+
+    def test_clean_request_carries_no_observed_field(self):
+        import io
+
+        stream = io.StringIO()
+        pipeline = self._pipeline(stream, request_interceptors=[StubInterceptor("a")])
+        pipeline.evaluate_request(CALL)
+        [event] = self._events(stream)
+        assert "observed" not in event
+
+    # -- result path (text) ---------------------------------------------------
+
+    def test_redaction_returns_original_text_byte_for_byte(self):
+        import io
+
+        from tollbooth.dlp import DlpResultInterceptor
+
+        stream = io.StringIO()
+        original = f"aws_access_key_id = {self.AWS_KEY}\n"
+        pipeline = self._pipeline(
+            stream, result_interceptors=[DlpResultInterceptor()], record="full"
+        )
+        verdict = pipeline.process_result(CALL, original)
+        assert verdict.decision is Decision.ALLOW
+        assert verdict.content == original
+        [event] = self._events(stream)
+        assert (event["decision"], event["observed"], event["reason_id"]) == (
+            "allow", "redact", "aws-access-key"
+        )
+        assert "content" not in event
+        assert self.AWS_KEY not in stream.getvalue()
+
+    def test_intentional_block_returns_original_and_observes_withhold(self):
+        import io
+
+        from tollbooth.dlp import DlpResultInterceptor
+
+        stream = io.StringIO()
+        original = "-----BEGIN RSA PRIVATE KEY-----"
+        dlp = DlpResultInterceptor(overrides={"private-key-pem": "block"})
+        verdict = self._pipeline(stream, result_interceptors=[dlp]).process_result(CALL, original)
+        assert (verdict.decision, verdict.content) == (Decision.ALLOW, original)
+        [event] = self._events(stream)
+        assert (event["observed"], event["reason_id"]) == ("withhold", "private-key-pem")
+
+    def test_result_stage_failure_returns_original_and_observes_withhold(self):
+        import io
+
+        stream = io.StringIO()
+        broken = StubResultInterceptor("flaky", error=RuntimeError("boom"))
+        verdict = self._pipeline(stream, result_interceptors=[broken]).process_result(CALL, "x")
+        assert (verdict.decision, verdict.content) == (Decision.ALLOW, "x")
+        [event] = self._events(stream)
+        assert (event["observed"], event["reason_id"]) == (
+            "withhold", "interceptor-failure:flaky"
+        )
+
+    # -- result path (structured) ----------------------------------------------
+
+    def test_structured_redaction_returns_original_tree(self):
+        import io
+
+        from tollbooth.dlp import DlpResultInterceptor
+
+        stream = io.StringIO()
+        tree = {"creds": {"key": self.AWS_KEY}, "n": 1}
+        pipeline = self._pipeline(
+            stream, result_interceptors=[DlpResultInterceptor()], record="full"
+        )
+        verdict = pipeline.process_result_tree(CALL, tree)
+        assert verdict.decision is Decision.ALLOW
+        assert verdict.tree == {"creds": {"key": self.AWS_KEY}, "n": 1}
+        [event] = self._events(stream)
+        assert (event["observed"], event["reason_id"]) == ("redact", "aws-access-key")
+        assert self.AWS_KEY not in stream.getvalue()
+
+    def test_unredactable_numeric_pan_returns_original_tree_one_event(self):
+        import io
+
+        from tollbooth.dlp import DlpResultInterceptor
+
+        stream = io.StringIO()
+        tree = {"card": 4111111111111111}
+        pipeline = self._pipeline(stream, result_interceptors=[DlpResultInterceptor()])
+        verdict = pipeline.process_result_tree(CALL, tree)
+        assert (verdict.decision, verdict.tree) == (Decision.ALLOW, {"card": 4111111111111111})
+        [event] = self._events(stream)
+        assert (event["observed"], event["reason_id"]) == ("withhold", "withheld:pan")
+
+    # -- enforce stays the default ----------------------------------------------
+
+    def test_default_pipeline_still_enforces(self):
+        rule = StubInterceptor("no-shell", decision=Decision.DENY)
+        assert Pipeline(request_interceptors=[rule]).evaluate_request(CALL).decision is (
+            Decision.DENY
+        )
+
+    # A fail-open skip alongside an observed redaction: the skip event must not
+    # record the REDACTED text — the client received the original, so that
+    # record would disagree with what crossed the boundary (D1 class).
+    @pytest.mark.parametrize("structured", [False, True], ids=["text", "tree"])
+    def test_fail_open_skip_with_observed_redaction(self, structured):
+        import io
+
+        from tollbooth.dlp import DlpResultInterceptor
+
+        stream = io.StringIO()
+        broken = StubResultInterceptor("flaky", error=RuntimeError("boom"))
+        pipeline = self._pipeline(
+            stream, result_interceptors=[broken, DlpResultInterceptor()],
+            fail_open=True, record="full",
+        )
+        if structured:
+            verdict = pipeline.process_result_tree(CALL, {"k": f"key {self.AWS_KEY}"})
+            assert verdict.tree == {"k": f"key {self.AWS_KEY}"}
+        else:
+            verdict = pipeline.process_result(CALL, f"key {self.AWS_KEY}")
+            assert verdict.content == f"key {self.AWS_KEY}"
+        events = self._events(stream)
+        assert [(e["reason_id"], e.get("observed")) for e in events] == [
+            ("fail-open:flaky", None), ("aws-access-key", "redact"),
+        ]
+        assert all("content" not in e for e in events)
+        assert "REDACTED" not in stream.getvalue()
