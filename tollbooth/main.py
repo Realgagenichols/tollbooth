@@ -382,6 +382,8 @@ def _report_config_hint(
         return str(path.resolve()), load_config(path).mode == "observe"
     matches, observing, loadable = [], [], 0
     for candidate in sorted(default_config_dir().glob("*.yaml")):
+        if not candidate.is_file():
+            continue  # a FIFO/dir named *.yaml would block or fail the read
         try:
             config = load_config(candidate)
         except ConfigError:
@@ -391,9 +393,14 @@ def _report_config_hint(
             observing.append(str(candidate))
             if config_digest(config) in digests:
                 matches.append(str(candidate))
-    named = matches or observing
+    # Falling back to "whatever observes" is only a fair guess when the log is
+    # the shared default one those configs write to (Opus I3).
+    using_default_log = not args.log or Path(args.log).resolve() == default_audit_log().resolve()
+    named = matches or (observing if using_default_log else [])
     if named:
         return ", ".join(named), True
+    if not using_default_log:
+        return None, True  # a foreign log: generic hint, no guessing
     return None, loadable == 0
 
 

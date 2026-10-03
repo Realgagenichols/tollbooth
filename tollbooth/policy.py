@@ -81,11 +81,17 @@ class Rule(BaseModel):
 
 @dataclass(frozen=True)
 class PolicyResult:
-    """Outcome of evaluating one tool call. rule_name is None for the default."""
+    """Outcome of evaluating one tool call. rule_name is None for the default.
+
+    observed (R16) is set only on an observe-mode ALLOW: the decision enforce
+    mode would have made. Callers use it to keep that call's RESULT out of
+    full-mode payload recording — in enforce mode the result never exists.
+    """
 
     decision: Decision
     rule_name: str | None
     message: str
+    observed: "Decision | None" = None
 
 
 def _normalize(value: str) -> str:

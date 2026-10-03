@@ -397,3 +397,27 @@ class TestObserveMode:
         assert (code, output) == (0, None)
         [event] = self._decisions(log)
         assert (event["observed"], event["reason_id"]) == ("withhold", "withheld:pan")
+
+    # Opus W2 via the hook: a would-be-denied Read's clean result must not be
+    # recorded in full mode (the pre-hook verdict isn't available to post).
+    def test_post_does_not_record_result_of_would_be_denied_call(self, tmp_path):
+        path = tmp_path / "tollbooth.yaml"
+        log = tmp_path / "audit.jsonl"
+        path.write_text(
+            "servers: {}\nmode: observe\npolicy:\n  rules:\n"
+            "    - {name: no-reads, action: deny, server: claude, tool: Read}\n"
+            f"audit:\n  log: {log}\n  record: full\n",
+            encoding="utf-8",
+        )
+        _, output = run("post", path, {
+            "session_id": "s", "tool_name": "Read", "tool_input": {"file_path": "/p/x.csv"},
+            "tool_response": "name,dob\nJane Roe,1984-02-11",
+        })
+        assert output is None
+        assert "Jane Roe" not in log.read_text(encoding="utf-8")
+        # Control: an allowed tool's clean result IS recorded in full mode.
+        run("post", path, {
+            "session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls"},
+            "tool_response": "allowed-output-sentinel",
+        })
+        assert "allowed-output-sentinel" in log.read_text(encoding="utf-8")

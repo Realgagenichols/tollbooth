@@ -67,7 +67,8 @@ class TestSummarize:
             make_event(path="result", reason_id="redacted:pan"),
             make_event(path="result", decision="deny", reason_id="withheld:pan"),
             make_event(path="result", decision="deny", reason_id="interceptor-failure:dlp-result"),
-            make_event(path="result", reason_id="fail-open:dlp-result"),  # not a finding
+            # A degraded allow IS a finding: checks were skipped (Opus W5).
+            make_event(path="result", reason_id="fail-open:dlp-result"),
         ]
         found = {(f.kind, f.id): f.count for f in summarize(events).findings}
         assert found == {
@@ -78,6 +79,7 @@ class TestSummarize:
             ("redact", "pan"): 1,
             ("withhold", "pan"): 1,
             ("withhold", "interceptor-failure:dlp-result"): 1,
+            ("skip", "dlp-result"): 1,
         }
         assert all(not f.observed for f in summarize(events).findings)
 
@@ -237,3 +239,25 @@ class TestReadTolerant:
         events, bad = read_events_tolerant(log)
         assert len(events) == 3  # the JSON array line is kept for summarize to judge
         assert bad == 1
+
+
+class TestOpusReportFindings:
+    # W5: skipped checks must never read as all-clear.
+    def test_fail_open_skips_are_findings(self):
+        events = [make_event(reason_id="fail-open:dlp-request"),
+                  make_event(path="result", reason_id="fail-open:dlp-result,inj")]
+        summary = summarize(events)
+        assert {(f.kind, f.id): f.count for f in summary.findings} == {
+            ("skip", "dlp-request"): 1, ("skip", "dlp-result"): 1, ("skip", "inj"): 1,
+        }
+        text = render_text(summary, OK, None)
+        assert "Nothing flagged" not in text
+        assert "skipped (fail-open)" in text
+
+    # I2: C1 controls and bidi overrides are escaped too.
+    @pytest.mark.parametrize("hostile", ["x\x9b31mRED", "a‮evil", "b⁦c"])
+    def test_c1_and_bidi_escaped(self, hostile):
+        text = render_text(summarize([make_event(tool=hostile)]), OK, None)
+        assert hostile not in text
+        for ch in ("\x9b", "‮", "⁦"):
+            assert ch not in text

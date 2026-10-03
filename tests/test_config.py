@@ -436,3 +436,31 @@ class TestReservedRuleNames:
             "    - {name: 'team:no-rm', action: deny, server: claude, tool: Bash}\n"
         )
         assert load_config(write_config(tmp_path, text)).policy.rules[0].name == "team:no-rm"
+
+
+class TestDigestStability:
+    # Opus W3: adding `mode` must not re-digest every existing config — the
+    # digest proves WHICH config was in force; a spurious change on upgrade
+    # reads as a swapped policy. Pinned from main's own code (independent source).
+    MAIN_DIGEST = "b0124fd107f91bd59830d00f7fd3d7ac2aa4564642bd22febaf0356d8950aa5e"
+
+    def test_enforce_config_digest_unchanged_from_v030(self, tmp_path):
+        from tollbooth.config import config_digest
+
+        path = write_config(tmp_path, "servers: {}\npolicy:\n  default: allow\n")
+        assert config_digest(load_config(path)) == self.MAIN_DIGEST
+
+    def test_observe_mode_changes_digest(self, tmp_path):
+        from tollbooth.config import config_digest
+
+        path = write_config(tmp_path, "servers: {}\nmode: observe\npolicy:\n  default: allow\n")
+        assert config_digest(load_config(path)) != self.MAIN_DIGEST
+
+
+class TestNonUtf8Config:
+    # Opus W6: a non-UTF-8 file is a ConfigError, not a traceback.
+    def test_non_utf8_is_config_error(self, tmp_path):
+        path = tmp_path / "bad.yaml"
+        path.write_bytes(b"servers: {}\n# caf\xe9\n")
+        with pytest.raises(ConfigError, match="UTF-8"):
+            load_config(path)

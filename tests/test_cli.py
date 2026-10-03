@@ -854,3 +854,37 @@ class TestReportCommand:
         assert out.splitlines()[0].startswith("⚠ Audit chain BROKEN")
         assert "1 line(s) could not be parsed" in out
         assert "would have redacted" in out
+
+    # Opus I3: with --log pointing outside the default dir, don't guess that
+    # an unrelated observing config in the default dir produced it.
+    def test_foreign_log_does_not_name_unrelated_default_config(
+        self, monkeypatch, capsys, tmp_path
+    ):
+        home = tmp_path / "xdg"
+        (home / "tollbooth").mkdir(parents=True)
+        (home / "tollbooth" / "unrelated.yaml").write_text(
+            "servers: {}\nmode: observe\n", encoding="utf-8"
+        )
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        log, _ = self._observe_log(elsewhere)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+        _, out, _ = self._run(monkeypatch, capsys, "--log", str(log))
+        last = out.rstrip().splitlines()[-1]
+        assert "unrelated.yaml" not in last
+        assert "mode: enforce" in last  # generic hint still shown
+
+    # Opus W6: stray non-UTF-8 / non-regular files in the config dir are skipped.
+    def test_default_dir_tolerates_junk_files(self, monkeypatch, capsys, tmp_path):
+        import os
+
+        home = tmp_path / "xdg"
+        tb = home / "tollbooth"
+        tb.mkdir(parents=True)
+        log, _ = self._observe_log(tb)
+        (tb / "latin1.yaml").write_bytes(b"mode: observe\n# caf\xe9\n")
+        os.mkfifo(tb / "fifo.yaml")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+        code, out, _ = self._run(monkeypatch, capsys)
+        assert code == 0
+        assert "would have blocked" in out

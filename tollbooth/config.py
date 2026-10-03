@@ -303,6 +303,11 @@ def load_config(path: str | Path) -> GatewayConfig:
         raw_text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ConfigError(f"cannot read config {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        # Position only — never the offending bytes (Pattern 11).
+        raise ConfigError(
+            f"config {path} is not valid UTF-8 (byte offset {exc.start})"
+        ) from exc
 
     try:
         raw = yaml.safe_load(raw_text)
@@ -460,7 +465,12 @@ def gateway_version() -> str:
 def config_digest(config: GatewayConfig) -> str:
     """SHA-256 over the canonical config dump: proves WHICH config was in
     force (R9) without recording contents — env blocks carry secrets."""
-    canonical = json.dumps(config.model_dump(mode="json"), sort_keys=True)
+    # `mode` is left out at its default so an enforcing config hashes exactly
+    # as it did before the field existed — an upgrade must not read as a
+    # swapped policy. Observe mode IS a different security posture, so it
+    # changes the digest.
+    exclude = {"mode"} if config.mode == "enforce" else None
+    canonical = json.dumps(config.model_dump(mode="json", exclude=exclude), sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 

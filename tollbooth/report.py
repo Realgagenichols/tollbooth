@@ -24,17 +24,18 @@ _OBSERVED_KINDS = {
     "redact": "redact",
     "withhold": "withhold",
 }
-_KIND_ORDER = ("block", "approval", "redact", "withhold")
+_KIND_ORDER = ("block", "approval", "redact", "withhold", "skip")
 _VERBS = {
     # kind: (observed wording, enforced wording)
     "block": ("would have blocked", "blocked"),
     "approval": ("would have required approval", "required approval"),
     "redact": ("would have redacted", "redacted"),
     "withhold": ("would have withheld", "withheld"),
+    "skip": ("skipped", "skipped"),  # fail-open: a stage that never inspected the call
 }
 # reason_id prefixes whose remainder is a comma-joined list of pattern ids.
 # Policy rule names are never split — a rule name may itself contain a comma.
-_ID_LIST_PREFIXES = ("redacted:", "withheld:")
+_ID_LIST_PREFIXES = ("redacted:", "withheld:", "fail-open:")
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,9 @@ def _classify(event: dict) -> tuple[str, bool] | None:
         return ("block", False) if _str(event, "path") == "request" else ("withhold", False)
     if decision == "allow" and reason is not None and reason.startswith("redacted:"):
         return "redact", False
+    if decision == "allow" and reason is not None and reason.startswith("fail-open:"):
+        # A degraded allow: checks were skipped. Never reads as all-clear.
+        return "skip", False
     return None
 
 
@@ -248,7 +252,8 @@ def render_text(
     lines.append("")
 
     observed = [f for f in summary.findings if f.observed]
-    enforced = [f for f in summary.findings if not f.observed]
+    enforced = [f for f in summary.findings if not f.observed and f.kind != "skip"]
+    skipped = [f for f in summary.findings if f.kind == "skip"]
     if not summary.findings:
         lines.append(f"Nothing flagged across {summary.calls} tool call(s).")
         return "\n".join(lines) + "\n"
@@ -259,6 +264,10 @@ def render_text(
     if enforced:
         lines.append("Enforced:")
         lines.extend(_finding_rows(enforced))
+        lines.append("")
+    if skipped:
+        lines.append("Checks skipped (fail-open) — these calls were NOT fully inspected:")
+        lines.extend(_finding_rows(skipped))
         lines.append("")
     if observed and show_hint:
         lines.append(_enforce_hint(config_hint))

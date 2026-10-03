@@ -678,3 +678,29 @@ audit:
     ]
     assert all(e["decision"] == "allow" for e in decisions)
     assert "AKIAIOSFODNN7EXAMPLE" not in audit_text
+
+
+async def test_gateway_observe_does_not_record_result_of_would_be_denied_call(tmp_path):
+    """Opus W2 via the gateway: observe mode forwards a call enforce mode would
+    deny; full-mode recording must not capture that result (it would never
+    exist in enforce mode). Control: an allowed call's result IS recorded."""
+    config_path = tmp_path / "tollbooth.yaml"
+    config_path.write_text(
+        "mode: observe\nservers:\n  fs:\n    command: unused-here\n"
+        "policy:\n  rules:\n    - {name: no-patients, action: deny, server: fs, tool: read_file,"
+        " where: {path: {prefix: /records}}}\naudit:\n  record: full\n",
+        encoding="utf-8",
+    )
+    audit_stream = io.StringIO()
+    gateway = build_gateway(load_config(config_path), audit_stream=audit_stream)
+    gateway.upstreams = {
+        "fs": FakeUpstream("fs", {"read_file": lambda args: f"contents of {args['path']}"})
+    }
+    async with create_connected_server_and_client_session(gateway.server) as client:
+        denied = await client.call_tool("fs_read_file", {"path": "/records/jane-roe.csv"})
+        allowed = await client.call_tool("fs_read_file", {"path": "/tmp/notes.txt"})
+    assert denied.content[0].text == "contents of /records/jane-roe.csv"  # forwarded
+    trail = audit_stream.getvalue()
+    assert "contents of /records/jane-roe.csv" not in trail
+    assert "contents of /tmp/notes.txt" in trail  # control (P21)
+    assert allowed.isError is False

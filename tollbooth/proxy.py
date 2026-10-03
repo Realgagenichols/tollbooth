@@ -119,17 +119,19 @@ class Gateway:
                 f"({type(exc).__name__})."
             )
 
-        return self._process_result(call, result)
+        return self._process_result(call, result, request_observed=verdict.observed is not None)
 
     def _process_result(
-        self, call: ToolCall, result: types.CallToolResult
+        self, call: ToolCall, result: types.CallToolResult, *, request_observed: bool = False
     ) -> types.CallToolResult:
         # Text blocks and structuredContent both run the result pipeline
         # (DLP redacts here, R7); any non-allow verdict withholds the result.
         processed: list[types.ContentBlock] = []
         for block in result.content:
             if isinstance(block, types.TextContent):
-                verdict = self.pipeline.process_result(call, block.text)
+                verdict = self.pipeline.process_result(
+                    call, block.text, request_observed=request_observed
+                )
                 if verdict.decision is not Decision.ALLOW or verdict.content is None:
                     return _error_result(verdict.message)
                 processed.append(block.model_copy(update={"text": verdict.content}))
@@ -138,7 +140,9 @@ class Gateway:
             ):
                 # R12: embedded text resources get the same redact/withhold
                 # semantics as text blocks.
-                verdict = self.pipeline.process_result(call, block.resource.text)
+                verdict = self.pipeline.process_result(
+                    call, block.resource.text, request_observed=request_observed
+                )
                 if verdict.decision is not Decision.ALLOW or verdict.content is None:
                     return _error_result(verdict.message)
                 resource = block.resource.model_copy(update={"text": verdict.content})
@@ -152,7 +156,9 @@ class Gateway:
         if structured is not None:
             # One walker in the pipeline decides AND records for the whole tree
             # (D1) — the proxy no longer post-processes the pipeline's answer.
-            verdict = self.pipeline.process_result_tree(call, structured)
+            verdict = self.pipeline.process_result_tree(
+                call, structured, request_observed=request_observed
+            )
             if verdict.decision is not Decision.ALLOW or verdict.tree is None:
                 return _error_result(verdict.message)
             structured = verdict.tree

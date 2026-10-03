@@ -208,7 +208,12 @@ def query_events(
 # Escape C0 controls + DEL in rendered fields: tool names and (full-mode)
 # content are upstream-controlled, and replay is read mid-incident — raw
 # ANSI/newlines could fabricate or hide timeline lines (section-4 review).
-_CONTROL_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(0x20), 0x7F)}
+_CONTROL_ESCAPES = {c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0xA0))}
+# Bidi embeddings/overrides/isolates and directional marks can visually reorder
+# a rendered line (a finding next to the wrong tool name) — escape them too.
+_CONTROL_ESCAPES.update(
+    {c: f"\\u{c:04x}" for c in (0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A))}
+)
 
 
 def _safe(value: object) -> str:

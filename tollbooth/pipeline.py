@@ -50,6 +50,12 @@ class TreeVerdict:
     message: str
 
 
+def _shape(tree: object) -> str:
+    """Canonical form for "did the walk change this tree?": the walker rebuilds
+    tuples as lists, which is not an edit, so compare serialized forms."""
+    return json.dumps(tree, ensure_ascii=False, default=str, sort_keys=True)
+
+
 class _ResultWithheld(Exception):
     """Internal: the result chain decided to withhold. Raised where the deciding
     interceptor's name is known and caught by whichever method owns the audit
@@ -170,7 +176,10 @@ class Pipeline:
 
     def _on_failure(self, stage_name: str, call: ToolCall, exc: Exception) -> bool:
         """Log a stage failure; return True if processing may continue (fail-open)."""
-        mode = "failed open" if self.fail_open else "fail-closed"
+        if self.observe:
+            mode = "failed (observe mode: recorded, call forwarded)"
+        else:
+            mode = "failed open" if self.fail_open else "fail-closed"
         log.error(
             "interceptor %r %s on %s/%s: %s",
             stage_name,
@@ -206,7 +215,15 @@ class Pipeline:
                 f"tollbooth: {call.server}/{call.tool} allowed (observe mode; "
                 f"would have been {verdict.decision}{by})."
             ),
+            observed=verdict.decision,
         )
+
+    def request_would_block(self, call: ToolCall) -> bool:
+        """Re-run the request chain WITHOUT auditing: would enforce mode stop
+        this call? For the hook adapter's post path, which can't see the pre
+        verdict but must keep a would-be-denied call's result out of full-mode
+        payload recording (R16)."""
+        return self._decide_request(call)[0].decision is not Decision.ALLOW
 
     def _decide_request(self, call: ToolCall) -> tuple[PolicyResult, str | None]:
         """Run the request chain WITHOUT auditing. Returns the enforce-mode
@@ -282,8 +299,14 @@ class Pipeline:
                 ) from exc
         return content, transformed, skipped
 
-    def process_result(self, call: ToolCall, content: str) -> ResultVerdict:
+    def process_result(
+        self, call: ToolCall, content: str, *, request_observed: bool = False
+    ) -> ResultVerdict:
+        """request_observed: the request was forwarded only because of observe
+        mode. Enforce mode would never have produced this result, so no event
+        records its content (R16) — whatever the record mode."""
         original = content
+        record = not request_observed
         try:
             content, transformed, skipped = self._run_result_chain(call, content)
         except _ResultWithheld as withheld:
@@ -302,12 +325,20 @@ class Pipeline:
         # and this content is post-enforcement (it's what the client receives).
         # In observe mode a transformed result goes back ORIGINAL, so no event
         # may record the transformed text as what crossed the boundary (R16).
-        observed_edit = self.observe and bool(transformed)
+        observed_edit = self.observe and (bool(transformed) or content != original)
         if skipped:
             self._audit(
                 "result", call, Decision.ALLOW, f"fail-open:{','.join(skipped)}",
-                content=None if observed_edit else content,
+                content=content if record and not observed_edit else None,
             )
+        if observed_edit and not transformed:
+            # An interceptor rewrote content without declaring reason_ids
+            # (ResultEdit's default) — observe still returns the original, and
+            # the trail says something would have changed it.
+            self._audit(
+                "result", call, Decision.ALLOW, "undeclared-edit", observed="redact"
+            )
+            return ResultVerdict(decision=Decision.ALLOW, content=original, message="ok")
         if observed_edit:
             # R16: nothing was redacted, so the reason is the bare pattern ids —
             # `redacted:` would claim an edit that never happened.
@@ -318,14 +349,16 @@ class Pipeline:
         if transformed:
             self._audit(
                 "result", call, Decision.ALLOW, f"redacted:{','.join(transformed)}",
-                content=content,
+                content=content if record else None,
             )
         clean = not skipped and not transformed
-        if clean and self.audit is not None and self.audit.records_content:
+        if clean and record and self.audit is not None and self.audit.records_content:
             self._audit("result", call, Decision.ALLOW, None, content=content)
         return ResultVerdict(decision=Decision.ALLOW, content=content, message="ok")
 
-    def process_result_tree(self, call: ToolCall, tree: object) -> TreeVerdict:
+    def process_result_tree(
+        self, call: ToolCall, tree: object, *, request_observed: bool = False
+    ) -> TreeVerdict:
         """Run the result path over a structured result (structuredContent, a
         hook tool_response), preserving shape and types. THE single walker that
         both the gateway and hook adapter share (D1): it decides AND records in
@@ -397,6 +430,13 @@ class Pipeline:
                 return TreeVerdict(decision=Decision.ALLOW, tree=tree, message="ok")
             self._audit("result", call, Decision.DENY, withheld.reason_id)
             return TreeVerdict(decision=Decision.DENY, tree=None, message=withheld.message)
+        record = not request_observed
+        if self.observe and not reasons and _shape(new_tree) != _shape(tree):
+            # Undeclared edit (see process_result) — original back, recorded.
+            if skips:
+                self._audit("result", call, Decision.ALLOW, f"fail-open:{','.join(skips)}")
+            self._audit("result", call, Decision.ALLOW, "undeclared-edit", observed="redact")
+            return TreeVerdict(decision=Decision.ALLOW, tree=tree, message="ok")
         if reasons and self.observe:
             # R16: the ORIGINAL tree goes back untouched, so no event records
             # the redacted tree as what crossed the boundary (and the observed
@@ -407,7 +447,7 @@ class Pipeline:
             return TreeVerdict(decision=Decision.ALLOW, tree=tree, message="ok")
         # One audit event for the whole structured result — the walk decided
         # once, so it records once. Content (full mode only) is the redacted tree.
-        dumped = json.dumps(new_tree, ensure_ascii=False, default=str)
+        dumped = json.dumps(new_tree, ensure_ascii=False, default=str) if record else None
         if skips:
             self._audit(
                 "result", call, Decision.ALLOW, f"fail-open:{','.join(skips)}", content=dumped
@@ -417,6 +457,6 @@ class Pipeline:
                 "result", call, Decision.ALLOW, f"redacted:{','.join(reasons)}", content=dumped
             )
         clean = not skips and not reasons
-        if clean and self.audit is not None and self.audit.records_content:
+        if clean and record and self.audit is not None and self.audit.records_content:
             self._audit("result", call, Decision.ALLOW, None, content=dumped)
         return TreeVerdict(decision=Decision.ALLOW, tree=new_tree, message="ok")

@@ -129,7 +129,18 @@ def handle_post(event: PostToolUseEvent, pipeline: Pipeline) -> dict | None:
     uses scans it, decides, and records in one place (D1)."""
     server, tool = resolve_tool(event.tool_name)
     call = ToolCall(server=server, tool=tool, args=event.tool_input, call_id=uuid.uuid4().hex)
-    verdict = pipeline.process_result_tree(call, event.tool_response)
+    # R16: the post hook can't see the pre verdict. If observe mode let through
+    # a call enforce mode would have stopped, its result must not be recorded
+    # (full mode) — re-decide the request, unaudited, only when that matters.
+    request_observed = (
+        pipeline.observe
+        and pipeline.audit is not None
+        and pipeline.audit.records_content
+        and pipeline.request_would_block(call)
+    )
+    verdict = pipeline.process_result_tree(
+        call, event.tool_response, request_observed=request_observed
+    )
     if verdict.decision is not Decision.ALLOW:
         # Withheld — tree is None. (A None here means DENY only; an ALLOW with a
         # None tree is a legitimately empty response and must defer, not withhold.)

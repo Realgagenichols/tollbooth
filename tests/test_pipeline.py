@@ -610,3 +610,98 @@ class TestObserveMatchesEnforce:
             assert observe == []
             return
         self._assert_same_verdicts(enforce, observe)
+
+
+class TestObserveHardening:
+    """Opus review W1/W2/I4."""
+
+    @staticmethod
+    def _events(stream):
+        import json
+
+        return [json.loads(line) for line in stream.getvalue().splitlines()]
+
+    @staticmethod
+    def _pipeline(stream, **kwargs):
+        from tollbooth.audit import AuditLogger
+
+        record = kwargs.pop("record", "metadata")
+        return Pipeline(audit=AuditLogger(stream, record=record), observe=True, **kwargs)
+
+    # W1: an interceptor may rewrite content without declaring reason_ids
+    # (ResultEdit's default). Observe must still hand back the original — and
+    # record that something would have changed it.
+    def test_undeclared_text_edit_returns_original_and_is_observed(self):
+        import io
+
+        stream = io.StringIO()
+        upper = StubResultInterceptor("shouty")
+        upper.check_result = lambda call, content: ResultEdit(content=content.upper())
+        verdict = self._pipeline(stream, result_interceptors=[upper]).process_result(CALL, "hi")
+        assert verdict.content == "hi"
+        [event] = self._events(stream)
+        assert (event["observed"], event["reason_id"]) == ("redact", "undeclared-edit")
+
+    def test_undeclared_tree_edit_returns_original_and_is_observed(self):
+        import io
+
+        stream = io.StringIO()
+        upper = StubResultInterceptor("shouty")
+        upper.check_result = lambda call, content: ResultEdit(content=content.upper())
+        # Upper-case keys: the plugin leaves them unchanged (a changed KEY would
+        # correctly withhold the whole tree, as enforce mode does).
+        tree = {"A": "hi", "B": [1, "x"]}
+        pipeline = self._pipeline(stream, result_interceptors=[upper])
+        verdict = pipeline.process_result_tree(CALL, tree)
+        assert verdict.tree == {"A": "hi", "B": [1, "x"]}
+        [event] = self._events(stream)
+        assert (event["observed"], event["reason_id"]) == ("redact", "undeclared-edit")
+
+    # W2: the result of a call enforce mode would have stopped never exists in
+    # enforce mode — so full mode must not record it in observe mode either.
+    @pytest.mark.parametrize("structured", [False, True], ids=["text", "tree"])
+    def test_result_of_observed_request_never_recorded(self, structured):
+        import io
+
+        stream = io.StringIO()
+        pipeline = self._pipeline(stream, record="full")
+        pii = "name,dob,diagnosis\nJane Roe,1984-02-11,positive"
+        if structured:
+            pipeline.process_result_tree(CALL, {"rows": pii}, request_observed=True)
+        else:
+            pipeline.process_result(CALL, pii, request_observed=True)
+        assert "Jane Roe" not in stream.getvalue()
+
+    def test_control_clean_result_still_recorded_in_full_mode(self):
+        # Control (P21): without request_observed, full mode records clean content.
+        import io
+
+        stream = io.StringIO()
+        self._pipeline(stream, record="full").process_result(CALL, "Jane Roe")
+        assert "Jane Roe" in stream.getvalue()
+
+    def test_evaluate_request_flags_observed_outcome(self):
+        import io
+
+        rule = StubInterceptor("no", decision=Decision.DENY)
+        result = self._pipeline(io.StringIO(), request_interceptors=[rule]).evaluate_request(CALL)
+        assert (result.decision, result.observed) == (Decision.ALLOW, Decision.DENY)
+
+    def test_request_would_block_does_not_audit(self):
+        import io
+
+        stream = io.StringIO()
+        rule = StubInterceptor("no", decision=Decision.DENY)
+        pipeline = self._pipeline(stream, request_interceptors=[rule])
+        assert pipeline.request_would_block(CALL) is True
+        assert stream.getvalue() == ""
+
+    # I4: an observe-mode failure log must not claim the call was blocked.
+    def test_observe_failure_log_says_forwarded(self, caplog):
+        import io
+
+        broken = StubInterceptor("flaky", error=RuntimeError("boom"))
+        with caplog.at_level(logging.ERROR):
+            self._pipeline(io.StringIO(), request_interceptors=[broken]).evaluate_request(CALL)
+        assert "fail-closed" not in caplog.text
+        assert "observe" in caplog.text
