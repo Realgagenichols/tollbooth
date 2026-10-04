@@ -640,7 +640,7 @@ class TestObserveHardening:
         verdict = self._pipeline(stream, result_interceptors=[upper]).process_result(CALL, "hi")
         assert verdict.content == "hi"
         [event] = self._events(stream)
-        assert (event["observed"], event["reason_id"]) == ("redact", "undeclared-edit")
+        assert (event["observed"], event["reason_id"]) == ("redact", "undeclared-edit:shouty")
 
     def test_undeclared_tree_edit_returns_original_and_is_observed(self):
         import io
@@ -655,7 +655,7 @@ class TestObserveHardening:
         verdict = pipeline.process_result_tree(CALL, tree)
         assert verdict.tree == {"A": "hi", "B": [1, "x"]}
         [event] = self._events(stream)
-        assert (event["observed"], event["reason_id"]) == ("redact", "undeclared-edit")
+        assert (event["observed"], event["reason_id"]) == ("redact", "undeclared-edit:shouty")
 
     # W2: the result of a call enforce mode would have stopped never exists in
     # enforce mode — so full mode must not record it in observe mode either.
@@ -714,3 +714,51 @@ class TestObserveHardening:
         pipeline = self._pipeline(stream, result_interceptors=[StubResultInterceptor("noop")])
         tree = {"t": (1, 2), 1: "x"}
         assert pipeline.process_result_tree(CALL, tree).tree is tree
+
+
+class TestUndeclaredEditsEnforce:
+    """Adjudicated D3: an edit without reason_ids is APPLIED and AUDITED, naming
+    the stage — never silent, never rejected (the plugin contract is public)."""
+
+    def test_enforce_audits_undeclared_text_edit_with_stage(self):
+        import io
+        import json
+
+        from tollbooth.audit import AuditLogger
+
+        stream = io.StringIO()
+        upper = StubResultInterceptor("shouty")
+        upper.check_result = lambda call, content: ResultEdit(content=content.upper())
+        pipeline = Pipeline(result_interceptors=[upper], audit=AuditLogger(stream))
+        verdict = pipeline.process_result(CALL, "hi")
+        assert verdict.content == "HI"  # applied, not rejected
+        [event] = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert (event["decision"], event["reason_id"]) == (
+            "allow", "redacted:undeclared-edit:shouty"
+        )
+
+    def test_enforce_audits_undeclared_tree_edit(self):
+        import io
+        import json
+
+        from tollbooth.audit import AuditLogger
+
+        stream = io.StringIO()
+        upper = StubResultInterceptor("shouty")
+        upper.check_result = lambda call, content: ResultEdit(content=content.upper())
+        pipeline = Pipeline(result_interceptors=[upper], audit=AuditLogger(stream))
+        verdict = pipeline.process_result_tree(CALL, {"A": "hi"})
+        assert verdict.tree == {"A": "HI"}
+        [event] = [json.loads(line) for line in stream.getvalue().splitlines()]
+        assert event["reason_id"] == "redacted:undeclared-edit:shouty"
+
+    def test_unchanged_content_is_not_an_edit(self):
+        import io
+
+        from tollbooth.audit import AuditLogger
+
+        stream = io.StringIO()
+        pipeline = Pipeline(result_interceptors=[StubResultInterceptor("noop")],
+                            audit=AuditLogger(stream))
+        pipeline.process_result(CALL, "hi")
+        assert stream.getvalue() == ""

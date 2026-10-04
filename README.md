@@ -106,7 +106,7 @@ tollbooth init
 `init` finds the agents installed on your machine (Claude Code, Claude Desktop, Cursor), shows exactly which files it will create and change, and asks before touching anything. Then it:
 
 - **Claude Code:** adds `PreToolUse`/`PostToolUse` hooks to `~/.claude/settings.json`. These cover Claude's built-in tools (Bash, Read, Write, …) **and** every MCP tool. Your existing hooks are kept, and `~/.claude.json` is never touched.
-- **Claude Desktop and Cursor:** moves their MCP servers behind the tollbooth gateway. Servers it can't wrap (SSE, disabled) are left alone and listed as not protected.
+- **Claude Desktop (macOS, Linux) and Cursor:** moves their MCP servers behind the tollbooth gateway. Servers it can't wrap are left alone and listed as not protected: SSE, disabled, a `url` with no declared `"type": "http"`, and anything using client-side `${...}` interpolation. Cursor support is **experimental** and hasn't yet been verified against Cursor itself. Note that Cursor also runs Claude Code's hooks from `~/.claude/settings.json`. tollbooth's rules don't recognize Cursor's tool names yet, so for Cursor, count on the gateway only.
 - Writes one config per client to `~/.config/tollbooth/<client>.yaml`, with DLP on and all configs sharing one audit log, `~/.config/tollbooth/audit.jsonl`. The Claude Code config also gets a starter policy of tripwires for risky use of its built-in tools (piping a download into a shell, reading credential files, `rm -rf ~`, force-push, uploading files with curl). Desktop and Cursor configs start with DLP only; add rules for their MCP tools as you learn what they do.
 - Leaves alone any server that uses client-side `${...}` interpolation, because the gateway wouldn't expand it. Refuses any client whose config file it can't safely parse. Either way, nothing else is blocked: the rest of the clients are still set up.
 
@@ -118,7 +118,7 @@ tollbooth report
 
 When the report looks right, change `mode: observe` to `mode: enforce` in the config it names, and restart the client.
 
-Every client file is backed up (to `~/.config/tollbooth/backups/`) before it changes. `tollbooth uninstall` removes exactly what `init` added and keeps any later edits you made. `init --dry-run` previews without changing anything, `--yes` skips the prompt, and `--client <name>` limits the run to one client. Both commands exit `1` if any client was refused or found broken, so scripts notice.
+Every client file is backed up (to `~/.config/tollbooth/backups/`) before it changes. `tollbooth uninstall` removes exactly what `init` added and keeps any later edits you made. If `tollbooth init` says "invalid choice", an older installed copy is shadowing the new one: run `uv tool upgrade mcp-tollbooth` first. `init --dry-run` previews without changing anything, `--yes` skips the prompt, and `--client <name>` limits the run to one client. Both commands exit `1` if any client was refused or found broken, so scripts notice.
 
 <details>
 <summary>Advanced: wire a client by hand</summary>
@@ -334,13 +334,18 @@ class TagInternalHosts:
 
     def check_result(self, call: ToolCall, content: str) -> ResultEdit:
         # Transform content, or `raise BlockResult(reason_id)` to withhold it.
+        # Declare WHY you changed it: reason_ids land in the audit trail. An
+        # edit with none is still applied but audited as undeclared-edit:<name>.
+        masked = content.replace("10.0.", "10.x.")
+        if masked != content:
+            return ResultEdit(content=masked, reason_ids=(f"{self.name}:masked",))
         return ResultEdit(content=content)
 
 def create(settings: dict) -> "TagInternalHosts":
     return TagInternalHosts()
 ```
 
-An interceptor may implement `check_request`, `check_result`, or both. Exported types: `ToolCall`, `PolicyResult`, `ResultEdit`, `BlockResult`, `Decision`, `RequestInterceptor`, `ResultInterceptor`. The shipped `examples/plugins/prompt_injection.py` is a reference result-path detector — see [limitations](#limitations).
+An interceptor may implement `check_request`, `check_result`, or both. Keep `check_request` free of side effects (no counters, no notifications): in observe mode with `record: full`, the Claude Code post-hook re-runs the request checks, without auditing them, to decide whether a result may be recorded. Exported types: `ToolCall`, `PolicyResult`, `ResultEdit`, `BlockResult`, `Decision`, `RequestInterceptor`, `ResultInterceptor`. The shipped `examples/plugins/prompt_injection.py` is a reference result-path detector — see [limitations](#limitations).
 
 ## Claude Code hooks
 

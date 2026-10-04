@@ -278,8 +278,14 @@ class Pipeline:
         for interceptor in self.result_interceptors:
             try:
                 edit = interceptor.check_result(call, content)
+                reason_ids = edit.reason_ids
+                if edit.content != content and not reason_ids:
+                    # An edit with no declared reason still changed what the
+                    # client gets: never silent (adjudicated 2026-10-03), and
+                    # still applied — `reason_ids` is optional in the public API.
+                    reason_ids = (f"undeclared-edit:{interceptor.name}",)
                 content = edit.content
-                transformed.extend(r for r in edit.reason_ids if r not in transformed)
+                transformed.extend(r for r in reason_ids if r not in transformed)
             except BlockResult as block:
                 # Intentional verdict — honored regardless of fail_open.
                 raise _ResultWithheld(

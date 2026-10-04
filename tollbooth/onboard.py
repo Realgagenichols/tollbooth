@@ -90,12 +90,19 @@ def detect_clients(
         claude_dir = None
     if claude_dir is not None and claude_dir.is_dir():
         clients.append(Client("claude-code", "hooks", claude_dir / "settings.json"))
+    desktop = None
     if platform == "darwin":
         desktop = (
             home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
         )
-        if desktop.is_file():
-            clients.append(Client("claude-desktop", "gateway", desktop))
+    elif platform.startswith("linux"):
+        # Official Linux beta since 2026-06-30. The path isn't in Anthropic's
+        # docs; detection is existence-gated, so a wrong guess means "not found".
+        xdg = env.get("XDG_CONFIG_HOME") or ""
+        base = Path(xdg) if os.path.isabs(xdg) else home / ".config"
+        desktop = base / "Claude" / "claude_desktop_config.json"
+    if desktop is not None and desktop.is_file():
+        clients.append(Client("claude-desktop", "gateway", desktop))
     cursor = home / ".cursor" / "mcp.json"
     if cursor.is_file():
         clients.append(Client("cursor", "gateway", cursor))
@@ -277,8 +284,33 @@ def resolve_binary(
     except (OSError, subprocess.CalledProcessError) as exc:
         raise OnboardError(f"`uv tool dir --bin` failed ({type(exc).__name__})") from exc
     bin_dir = Path(out.stdout.strip())
+    installed = _installed_tool_version(uv, env, run)
+    if installed is not None and _version_key(installed) > _version_key(version):
+        # A pinned old `uvx --from mcp-tollbooth==X` would otherwise silently
+        # replace the newer tool every client points at (adjudicated D2).
+        raise OnboardError(
+            f"tollbooth {installed} is already installed, newer than this {version}; "
+            "run `tollbooth init` with the installed one instead"
+        )
     install = [uv, "tool", "install", "--compile-bytecode", f"{DISTRIBUTION}=={version}"]
     return str(bin_dir / "tollbooth"), install
+
+
+def _installed_tool_version(
+    uv: str, env: Mapping[str, str], run: Callable[..., subprocess.CompletedProcess]
+) -> str | None:
+    """Version of an existing `uv tool install mcp-tollbooth`, or None."""
+    try:
+        out = run([uv, "tool", "list"], capture_output=True, text=True, check=True,
+                  env=dict(env))
+    except (OSError, subprocess.CalledProcessError):
+        return None  # can't tell: fall through to the pinned install
+    match = re.search(rf"^{re.escape(DISTRIBUTION)} v(\S+)", out.stdout or "", re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in re.findall(r"\d+", version))
 
 
 # -- init --------------------------------------------------------------------------
@@ -495,6 +527,9 @@ def _plan_gateway_client(client: Client, config_path: Path, home: Path) -> Clien
     return plan
 
 
+_HTTP_TYPES = ("http", "streamable-http", "streamableHttp")
+
+
 def _classify_entries(
     entries: Mapping[str, object],
 ) -> tuple[dict[str, UpstreamConfig], list[tuple[str, str]]]:
@@ -516,9 +551,17 @@ def _classify_entries(
             # The gateway would pass `${env:X}` through literally — a silent
             # auth/launch failure. Leave it with the client, which expands it.
             kept.append((name, "uses client-side ${...} interpolation"))
+        elif "url" in entry and entry.get("type") not in _HTTP_TYPES:
+            # Cursor doesn't document how it picks SSE vs streamable HTTP for
+            # an untyped url, and the gateway only speaks the latter
+            # (adjudicated D1): leave it with the client unless declared.
+            kept.append((name, 'transport not declared; add "type": "http" to protect it'))
         else:
+            # `type` is the client's transport hint; the gateway classifies by
+            # field presence and rejects unknown keys.
+            spec = {k: v for k, v in entry.items() if k != "type"}
             try:
-                servers[name] = _route_server_entry(name, entry)
+                servers[name] = _route_server_entry(name, spec)
             except ValueError as exc:
                 # Sanitized (no values): _route_server_entry renders location/type only.
                 kept.append((name, f"cannot gateway it ({exc})"))
@@ -583,7 +626,9 @@ def render_plan(plan: InitPlan) -> str:
         name = cp.client.name
         wrapped = ", ".join(_safe(n) for n in cp.wrapped)
         if cp.status == "install":
-            lines.append(f"{name}: {cp.reason}")
+            suffix = " (experimental: not yet verified against Cursor itself)" if (
+                name == "cursor") else ""
+            lines.append(f"{name}: {cp.reason}{suffix}")
             if cp.reuse_config:
                 lines.append(f"  reuse   {show(cp.config_path, plan.home)}  (your existing config)")
             else:
@@ -604,6 +649,12 @@ def render_plan(plan: InitPlan) -> str:
             lines.append(f"  not protected: {_safe(kept)} ({why})")
     if any(cp.status == "install" for cp in plan.clients):
         lines.append(f"Audit log: {show(plan.audit_log, plan.home)}")
+    if any(cp.client.name == "cursor" for cp in plan.clients):
+        lines.append(
+            "Note: Cursor also runs Claude Code's hooks (~/.claude/settings.json). "
+            "tollbooth's Claude Code rules don't recognize Cursor's tool names yet, "
+            "so for Cursor count on the gateway only."
+        )
     return "\n".join(lines) + "\n"
 
 

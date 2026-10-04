@@ -69,7 +69,7 @@ USER_HOOK = {"matcher": "Bash", "hooks": [{"type": "command", "command": "~/bin/
 CURSOR_SERVERS = {
     "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"],
                "env": {"GITHUB_TOKEN": "ghp_sandboxsandboxsandboxsandbox000000"}},
-    "linear": {"url": "https://mcp.linear.example/mcp"},
+    "linear": {"type": "http", "url": "https://mcp.linear.example/mcp"},
     "legacy": {"type": "sse", "url": "https://old.example/sse"},
 }
 DESKTOP_SERVERS = {"fs": {"command": "npx", "args": ["-y", "server-filesystem", "/tmp"]}}
@@ -393,7 +393,8 @@ class TestResolveBinary:
         cache = tmp_path / "cache" / "uv"
         prefix = cache / "archive-v0" / "abc123"
         prefix.mkdir(parents=True)
-        run = FakeRun({("cache", "dir"): f"{cache}\n", ("tool", "dir", "--bin"): "/u/bin\n"})
+        run = FakeRun({("cache", "dir"): f"{cache}\n", ("tool", "dir", "--bin"): "/u/bin\n",
+                       ("tool", "list"): ""})
         binary, install = resolve_binary(
             prefix=prefix, env={"UV": "/u/uv"}, version="0.4.0", run=run
         )
@@ -709,7 +710,7 @@ class TestEngineReviewFixes:
 
         resolve_binary(prefix=tmp_path / "x", env={"UV": "uv", "UV_CACHE_DIR": "/c"},
                        version="1", run=run)
-        assert seen == ["/c", "/c"]  # both uv calls (cache dir, tool dir) get env
+        assert seen == ["/c", "/c", "/c"]  # every uv call (cache dir, tool dir, tool list)
 
     def test_existing_loose_config_dir_is_tightened(self, sandbox):
         home, env, platform = sandbox
@@ -843,7 +844,8 @@ class TestOpusO2Fixes:
         home, env, platform = sandbox
         path = home / ".cursor" / "mcp.json"
         path.write_text(json.dumps({"mcpServers": {"x": {
-            "url": "https://x.example/mcp", "headers": {"A": "Bearer ${TOKEN}"}}}}),
+            "type": "http", "url": "https://x.example/mcp",
+            "headers": {"A": "Bearer ${TOKEN}"}}}}),
             encoding="utf-8")
         plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
         assert plan.clients[0].wrapped == ["x"]
@@ -1149,3 +1151,90 @@ class TestOpusReverifyFixes:
                              f"{BIN} hook {{kind}} -c /home/me/tollbooth/mine.yaml")
         plan = build_uninstall_plan(home, env, platform, only="claude-code")
         assert plan.clients[0].status == "absent" and "by hand" in plan.clients[0].reason
+
+
+class TestAdjudicated:
+    """/adjudicate verdicts (2026-10-03): D1 Cursor, D2 uvx downgrade, plus the
+    no-panel decisions (Linux Desktop detection)."""
+
+    # D1: an untyped url entry's transport is unknown (Cursor doesn't document
+    # its inference) — leave it with the client.
+    def test_untyped_url_stays_with_the_client(self, sandbox):
+        home, env, platform = sandbox
+        (home / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {
+            "untyped": {"url": "https://a.example/mcp"},
+            "typed": {"type": "http", "url": "https://b.example/mcp"},
+            "stdio": {"command": "x"}}}), encoding="utf-8")
+        plan = build_init_plan(home, env, binary=BIN, platform=platform, only="cursor")
+        assert plan.clients[0].wrapped == ["typed", "stdio"]
+        assert any(n == "untyped" and "transport" in why for n, why in plan.clients[0].kept)
+
+    def test_typed_http_entry_type_key_is_accepted_by_the_gateway(self, sandbox):
+        home, env, platform = sandbox
+        (home / ".cursor" / "mcp.json").write_text(json.dumps({"mcpServers": {
+            "typed": {"type": "http", "url": "https://b.example/mcp"}}}), encoding="utf-8")
+        plan, _ = init(home, env, platform, only="cursor")
+        from tollbooth.config import load_config
+
+        cfg = home / ".config" / "tollbooth" / "cursor.yaml"
+        assert load_config(cfg).servers["typed"].url == "https://b.example/mcp"
+
+    def test_cursor_is_labelled_experimental(self, sandbox):
+        home, env, platform = sandbox
+        text = render_plan(build_init_plan(home, env, binary=BIN, platform=platform))
+        cursor_line = next(line for line in text.splitlines() if line.startswith("cursor:"))
+        assert "experimental" in cursor_line
+
+    def test_warns_that_cursor_also_runs_claude_code_hooks(self, sandbox):
+        home, env, platform = sandbox
+        text = render_plan(build_init_plan(home, env, binary=BIN, platform=platform))
+        assert "Cursor also runs Claude Code's hooks" in text
+
+    def test_no_cursor_warning_without_cursor(self, sandbox):
+        home, env, platform = sandbox
+        (home / ".cursor" / "mcp.json").unlink()
+        text = render_plan(build_init_plan(home, env, binary=BIN, platform=platform))
+        assert "Cursor also runs" not in text
+
+    # D2: a pinned old uvx run must not replace a newer tool install.
+    def test_refuses_to_downgrade_a_newer_tool_install(self, tmp_path):
+        cache = tmp_path / "cache"
+        prefix = cache / "archive-v0" / "x"
+        prefix.mkdir(parents=True)
+        run = FakeRun({
+            ("cache", "dir"): f"{cache}\n",
+            ("tool", "dir", "--bin"): "/u/bin\n",
+            ("tool", "list"): "mcp-tollbooth v0.4.0\n- tollbooth\nruff v0.6.0\n- ruff\n",
+        })
+        with pytest.raises(OnboardError, match="newer"):
+            resolve_binary(prefix=prefix, env={"UV": "/u/uv"}, version="0.3.0", run=run)
+
+    @pytest.mark.parametrize("listing", ["", "ruff v0.6.0\n- ruff\n", "mcp-tollbooth v0.2.1\n"])
+    def test_installs_when_absent_or_older(self, tmp_path, listing):
+        cache = tmp_path / "cache"
+        prefix = cache / "archive-v0" / "x"
+        prefix.mkdir(parents=True)
+        run = FakeRun({
+            ("cache", "dir"): f"{cache}\n",
+            ("tool", "dir", "--bin"): "/u/bin\n",
+            ("tool", "list"): listing,
+        })
+        binary, install = resolve_binary(
+            prefix=prefix, env={"UV": "/u/uv"}, version="0.4.0", run=run)
+        assert install is not None and install[-1] == "mcp-tollbooth==0.4.0"
+
+    # Measured: Claude Desktop shipped an official Linux beta (2026-06-30).
+    # Detection is existence-gated, so a wrong guess can only mean "not found".
+    def test_desktop_detected_on_linux(self, tmp_path):
+        cfg = tmp_path / ".config" / "Claude" / "claude_desktop_config.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text("{}", encoding="utf-8")
+        [client] = detect_clients(tmp_path, {}, "linux")
+        assert (client.name, client.path) == ("claude-desktop", cfg)
+
+    def test_desktop_linux_honors_xdg_config_home(self, tmp_path):
+        cfg = tmp_path / "xdg" / "Claude" / "claude_desktop_config.json"
+        cfg.parent.mkdir(parents=True)
+        cfg.write_text("{}", encoding="utf-8")
+        [client] = detect_clients(tmp_path, {"XDG_CONFIG_HOME": str(tmp_path / "xdg")}, "linux")
+        assert client.path == cfg
