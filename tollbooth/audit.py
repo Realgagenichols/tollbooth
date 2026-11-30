@@ -52,32 +52,121 @@ class AuditError(Exception):
     input that may embed payloads (Pattern 11)."""
 
 
-def tail_state(path: str | Path) -> tuple[int, str] | None:
-    """(seq, raw line) of the last event in an existing log, or None if the
-    file is missing or empty. Used to seed the chain when appending (R8)."""
-    path = Path(path)
+def _read_lines(path: Path) -> list[str | None]:
+    """Every line of a log, framed exactly as the writer's tail reader frames
+    it: split the BYTES on '\\n', decode each line on its own. None marks a
+    line that is not UTF-8 — damage to report, not a reason to crash."""
     try:
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+    except OSError as exc:
+        raise AuditError(f"cannot read audit log {path}: {exc.strerror or exc}") from exc
+    raw = data.split(b"\n")
+    if raw and raw[-1] == b"":
+        raw.pop()  # trailing newline, not an empty record
+    lines: list[str | None] = []
+    for chunk in raw:
+        try:
+            lines.append(chunk.decode("utf-8"))
+        except UnicodeDecodeError:
+            lines.append(None)
+    return lines
+
+
+# Bytes read from the END of the log to find the chain head. The window grows
+# only when a single line (a full-mode payload) or a run of damage is longer.
+TAIL_CHUNK = 64 * 1024
+# Written by a logger that found damage at the tail and started a new chain
+# segment after it (review B3). `verify_chain` accepts unparseable lines ONLY
+# when such an event follows them and links to the last valid event — and
+# reports them, so a recovery is never a silent repair.
+RECOVERY_EVENT = "chain-recovery"
+
+
+def _event_seq(line: str) -> int | None:
+    """The seq of a resumable event line, or None if the line is not one —
+    the SAME test `verify_chain` applies (an object with `seq` and `prev`)."""
+    try:
+        event = json.loads(line)
+        seq = event["seq"]
+        _ = event["prev"], event.get
+    except (ValueError, RecursionError, KeyError, TypeError, AttributeError):
+        return None
+    # bool is an int subclass — a tampered `"seq": true` must not resume.
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) else None
+
+
+@dataclass(frozen=True)
+class _Tail:
+    """What the end of a non-empty log looks like to a writer about to append."""
+
+    seq: int | None  # last valid event; None when the log holds no valid event
+    line: str | None
+    corrupt: int  # unparseable lines after that event
+    unterminated: bool  # the file does not end in a newline (torn write)
+
+
+def _read_tail(path: Path) -> _Tail | None:
+    """Find the last valid event by reading BACKWARDS from the end of the log,
+    so the cost does not grow with the log. None: missing or empty."""
+    try:
+        with open(path, "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            if size == 0:
+                return None
+            window = TAIL_CHUNK
+            while True:
+                start = max(0, size - window)
+                handle.seek(start)
+                data = handle.read(size - start)
+                unterminated = not data.endswith(b"\n")
+                if start > 0:
+                    # The window opens mid-line: drop that partial first line.
+                    _, newline, data = data.partition(b"\n")
+                    if not newline:
+                        window *= 4
+                        continue
+                lines = data.split(b"\n")
+                if not unterminated:
+                    lines.pop()  # trailing newline, not an empty record
+                for corrupt, raw in enumerate(reversed(lines)):
+                    try:
+                        line = raw.decode("utf-8")
+                    except UnicodeDecodeError:
+                        continue
+                    seq = _event_seq(line)
+                    if seq is not None:
+                        return _Tail(seq, line, corrupt, unterminated)
+                if start == 0:
+                    return _Tail(None, None, len(lines), unterminated)
+                window *= 4
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise AuditError(f"cannot read audit log {path}: {exc}") from exc
-    lines = _split_lines(text)
-    if not lines:
+        raise AuditError(f"cannot read audit log {path}: {exc.strerror or exc}") from exc
+
+
+def tail_state(path: str | Path) -> tuple[int, str] | None:
+    """(seq, raw line) of the last event in an existing log, or None if the
+    file is missing or empty. Strict: raises when the log does not END in a
+    valid event (a file-aware AuditLogger recovers from that by itself)."""
+    path = Path(path)
+    tail = _read_tail(path)
+    if tail is None:
         return None
-    last = lines[-1]
-    try:
-        seq = json.loads(last)["seq"]
-        # bool is an int subclass — a tampered `"seq": true` must not resume.
-        if not isinstance(seq, int) or isinstance(seq, bool):
-            raise KeyError("seq")
-    except (ValueError, RecursionError, KeyError, TypeError) as exc:
-        # Line number + path only — never the line itself (Pattern 11).
+    if tail.seq is None or tail.line is None or tail.corrupt:
+        # Path only — never the line itself (Pattern 11).
         raise AuditError(
-            f"cannot resume audit chain: {path} line {len(lines)} "
-            "is not a valid audit event"
-        ) from exc
-    return seq, last
+            f"cannot resume audit chain: the last line of {path} is not a valid audit event"
+        )
+    return tail.seq, tail.line
+
+
+@dataclass(frozen=True)
+class Recovery:
+    """A run of unparseable lines the chain was restarted after (review B3)."""
+
+    line: int  # 1-based line number of the first unparseable line
+    skipped_lines: int
 
 
 @dataclass(frozen=True)
@@ -88,31 +177,49 @@ class ChainHead:
     events: int
     seq: int | None  # None for an empty log
     digest: str
+    # Damage the chain was restarted after. The links hold, but events may be
+    # missing where each run sits — callers must surface these, never hide them.
+    recovered: tuple[Recovery, ...] = ()
 
 
 def verify_chain(path: str | Path, key: bytes | None = None) -> ChainHead:
     """Validate the audit chain (R8): every line parses, seq is gapless, and
     each `prev` matches the digest of the preceding line. Raises AuditError at
     the first break — naming path/line/seq only, never event contents.
+
+    Unparseable lines are tolerated only when a `chain-recovery` event follows
+    them and continues seq/prev from the last valid event; each such run is
+    returned in `ChainHead.recovered`.
     """
     path = Path(path)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise AuditError(f"cannot read audit log {path}: {exc}") from exc
-
+    lines = _read_lines(path)
     prev = GENESIS
     expected_seq = 0
-    lines = _split_lines(text)
+    events = 0
+    recovered: list[Recovery] = []
+    damaged: list[int] = []  # line numbers of a run not (yet) followed by a recovery
+
+    def invalid(lineno: int) -> AuditError:
+        return AuditError(
+            f"audit chain invalid: {path} line {lineno} is not a valid audit event"
+        )
+
     for lineno, line in enumerate(lines, start=1):
         try:
-            event = json.loads(line)
+            event = json.loads(line)  # a None (undecodable) line raises TypeError
             seq = event["seq"]
             claimed_prev = event["prev"]
-        except (ValueError, RecursionError, KeyError, TypeError) as exc:
-            raise AuditError(
-                f"audit chain invalid: {path} line {lineno} is not a valid audit event"
-            ) from exc
+            kind = event.get("event")
+        except (ValueError, RecursionError, KeyError, TypeError, AttributeError):
+            damaged.append(lineno)
+            continue
+        assert line is not None
+        if damaged:
+            if kind != RECOVERY_EVENT:
+                raise invalid(damaged[0])
+            recovered.append(Recovery(line=damaged[0], skipped_lines=len(damaged)))
+            damaged = []
+        events += 1
         if not isinstance(seq, int) or isinstance(seq, bool):
             raise AuditError(
                 f"audit chain invalid: {path} line {lineno} has an invalid sequence number"
@@ -129,31 +236,38 @@ def verify_chain(path: str | Path, key: bytes | None = None) -> ChainHead:
             )
         prev = _line_digest(line, key)
         expected_seq = seq + 1
-
-    if not lines:
-        return ChainHead(events=0, seq=None, digest=GENESIS)
-    return ChainHead(events=len(lines), seq=expected_seq - 1, digest=prev)
+    if damaged:
+        raise invalid(damaged[0])
+    return ChainHead(
+        events=events,
+        seq=expected_seq - 1 if events else None,
+        digest=prev,
+        recovered=tuple(recovered),
+    )
 
 
 def _read_events(path: str | Path) -> list[dict]:
     """Parse a JSONL audit log. Loud on malformed lines — line number only,
     never content (Pattern 11). Does NOT verify the chain; use verify_chain."""
     path = Path(path)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise AuditError(f"cannot read audit log {path}: {exc}") from exc
     parsed: list[dict] = []
-    for lineno, line in enumerate(_split_lines(text), start=1):
+    damaged: int | None = None  # first unparseable line not yet followed by a recovery
+    for lineno, line in enumerate(_read_lines(path), start=1):
         try:
-            event = json.loads(line)
+            event = json.loads(line)  # type: ignore[arg-type]
             if not isinstance(event, dict):
                 raise TypeError("not an object")
-        except (ValueError, RecursionError, TypeError) as exc:
-            raise AuditError(
-                f"audit log invalid: {path} line {lineno} is not a valid audit event"
-            ) from exc
+        except (ValueError, RecursionError, TypeError):
+            damaged = damaged or lineno
+            continue
+        if damaged is not None and event.get("event") != RECOVERY_EVENT:
+            break
+        damaged = None  # damage a writer recovered from is skipped
         parsed.append(event)
+    if damaged is not None:
+        raise AuditError(
+            f"audit log invalid: {path} line {damaged} is not a valid audit event"
+        )
     return parsed
 
 
@@ -342,13 +456,24 @@ class AuditLogger:
         self._seq += 1
 
     def _reseed_from_tail(self) -> None:
-        state = tail_state(self._path)
-        if state is None:
+        """Re-seed seq/prev from the log's tail. If the tail is damaged (a torn
+        or foreign line), start a new segment instead of failing every call
+        (review B3): keep the damage, terminate it, and write a `chain-recovery`
+        event that links to the last VALID event — which `audit verify` reports.
+        """
+        tail = _read_tail(self._path)
+        if tail is None or tail.line is None or tail.seq is None:
             self._seq, self._prev = 0, GENESIS
         else:
-            last_seq, last_line = state
-            self._seq = last_seq + 1
-            self._prev = _line_digest(last_line, self._key)
+            self._seq = tail.seq + 1
+            self._prev = _line_digest(tail.line, self._key)
+        if tail is None:
+            return
+        if tail.unterminated:
+            # Never append an event onto a torn line — that would lose it too.
+            self._stream.write("\n")
+        if tail.corrupt:
+            self._write_event({"event": RECOVERY_EVENT, "skipped_lines": tail.corrupt})
 
     def _emit(self, fields: dict, *, only_if: Callable[[], bool] | None = None) -> None:
         # only_if (used by ensure_session_start) is evaluated under the write
@@ -395,7 +520,8 @@ class AuditLogger:
         if self._path is None:
             return False
         try:
-            text = self._path.read_text(encoding="utf-8")
+            # errors="replace": a damaged (non-UTF-8) line must not crash the scan.
+            text = self._path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
             return False
         for line in _split_lines(text):

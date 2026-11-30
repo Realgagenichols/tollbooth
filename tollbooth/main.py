@@ -321,6 +321,23 @@ def cmd_audit_verify(log_path: str) -> int:
         # Tampered/unreadable log is a finding (exit 1), not a usage error (2).
         print(f"tollbooth: {exc}", file=sys.stderr)
         return 1
+    if head.recovered:
+        # Review B3: the links hold, but the log was damaged and a writer
+        # restarted the chain after it — events may be missing at each point.
+        # A finding (exit 1), never an OK. Line numbers only, never contents.
+        for run in head.recovered:
+            print(
+                f"tollbooth: audit log has a gap: {run.skipped_lines} damaged line(s) at "
+                f"line {run.line} of {log_path} were skipped and logging carried on; "
+                "anything recorded in them is lost",
+                file=sys.stderr,
+            )
+        print(
+            f"tollbooth: the other {head.events} event(s) verify; to start a clean log, "
+            "move this file aside",
+            file=sys.stderr,
+        )
+        return 1
     mode = "hmac-sha256 (keyed)" if key else "sha256 (unkeyed)"
     if head.seq is None:
         print(f"OK: 0 events, mode={mode}")
@@ -437,9 +454,11 @@ def cmd_report(args: argparse.Namespace) -> int:
         )
     try:
         head = verify_chain(log_path, key=audit_key_from_env())
-        integrity = Integrity(
-            ok=True, detail=f"{head.events} event(s), head seq={head.seq}"
-        )
+        lost = sum(run.skipped_lines for run in head.recovered)
+        detail = f"{head.events} event(s), head seq={head.seq}"
+        if lost:
+            detail += f"; {lost} damaged line(s) skipped where logging recovered (events lost)"
+        integrity = Integrity(ok=not head.recovered, detail=detail)
     except AuditError as exc:
         # Location-only message (path/line/seq) — never event contents.
         integrity = Integrity(ok=False, detail=str(exc))

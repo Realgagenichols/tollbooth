@@ -7,10 +7,15 @@ pre: deny / ask, or silence to defer to the client's native permission flow
 (tollbooth never auto-approves); post: redacted output via
 `updatedToolOutput`, or a withholding message when a result is blocked.
 
-Fail-closed (R4): ANY internal error — malformed stdin, broken config,
-pipeline crash — emits a blocking response naming only the exception type.
-Hook stdin is external input: tool arguments and results may carry secrets,
-so validation errors never echo values (Patterns 11, 13).
+Fail-closed (R4): in enforce mode ANY internal error — malformed stdin, broken
+config, pipeline crash — emits a blocking response. Hook stdin is external
+input: tool arguments and results may carry secrets, so errors name only the
+exception type, or a file path and its fix, never values (Patterns 11, 13).
+
+Observe mode never blocks (review B3): the same errors are reported to the user
+as a `systemMessage` and the call proceeds. The mode lives in the config, so a
+config that cannot be read at all cannot claim observe mode and fails closed.
+A config that stops loading falls back to the last version that did.
 """
 
 import json
@@ -21,16 +26,19 @@ import uuid
 from pathlib import Path
 from typing import Any, TextIO
 
+import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from tollbooth.audit import AuditLogger, audit_key_from_env
+from tollbooth.audit import AuditError, AuditLogger, audit_key_from_env
 from tollbooth.config import (
     VIRTUAL_SERVER,
+    ConfigError,
     GatewayConfig,
     _gateway_command,
     config_digest,
     gateway_version,
     load_config,
+    load_config_or_last_good,
 )
 from tollbooth.pipeline import Pipeline, ToolCall
 from tollbooth.plugins import build_interceptors
@@ -150,9 +158,35 @@ def handle_post(event: PostToolUseEvent, pipeline: Pipeline) -> dict | None:
     return _hook_output(kind="post", fields={"updatedToolOutput": verdict.tree})
 
 
-def _fail_closed_output(kind: str, exc: Exception) -> dict:
-    # Exception TYPE only: arbitrary errors may echo stdin values (Pattern 11).
-    reason = f"tollbooth: hook failed closed ({type(exc).__name__})"
+def _failure_reason(exc: Exception, config_path: str) -> str:
+    """ConfigError/AuditError messages are path-and-location only by contract;
+    anything else may echo stdin values, so only its TYPE is named (Pattern 11)."""
+    if isinstance(exc, ConfigError):
+        return (
+            f"tollbooth: hook failed ({exc}). Check it with "
+            f"`tollbooth validate -c {shlex.quote(config_path)}`."
+        )
+    if isinstance(exc, AuditError):
+        return f"tollbooth: hook failed ({exc}). Make that file writable, or change `audit.log`."
+    return f"tollbooth: hook failed ({type(exc).__name__})"
+
+
+def _declares_observe(config_path: str) -> bool:
+    """Does a config that failed to LOAD still plainly say `mode: observe`?
+    Read leniently: the answer only decides whether a broken config blocks."""
+    try:
+        raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return False
+    return isinstance(raw, dict) and raw.get("mode") == "observe"
+
+
+def _failure_output(kind: str, exc: Exception, *, observe: bool, config_path: str) -> dict:
+    reason = _failure_reason(exc, config_path)
+    if observe:
+        # Observe mode never blocks — but never fails silently either (review B3).
+        return {"systemMessage": f"{reason} Observe mode: this call went ahead unchecked."}
+    reason = f"{reason} — failed closed"
     if kind == "post":
         return _hook_output(kind, {"updatedToolOutput": f"{reason} — result withheld"})
     return _hook_output(
@@ -163,9 +197,17 @@ def _fail_closed_output(kind: str, exc: Exception) -> dict:
 def _build_pipeline(config: GatewayConfig, event: PreToolUseEvent, stack) -> Pipeline:
     request_interceptors, result_interceptors = build_interceptors(config)
     if config.audit.log is not None:
-        stream: TextIO = stack.enter_context(
-            open(config.audit.log, "a", encoding="utf-8")  # noqa: SIM115
-        )
+        try:
+            # A missing directory is not a reason to block (review B3).
+            Path(config.audit.log).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            stream: TextIO = stack.enter_context(
+                open(config.audit.log, "a", encoding="utf-8")  # noqa: SIM115
+            )
+        except OSError as exc:
+            raise AuditError(
+                f"the audit log {config.audit.log} cannot be opened "
+                f"({(exc.strerror or 'unknown error').lower()})"
+            ) from exc
         path: str | None = config.audit.log
     else:
         stream, path = sys.stderr, None
@@ -233,14 +275,30 @@ def parse_hook_command(command: object) -> tuple[str, Path, str] | None:
 
 def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:
     """Process one hook invocation end to end. Always exits 0: the verdict is
-    the JSON on stdout, and an internal failure IS a blocking verdict."""
+    the JSON on stdout, and in enforce mode an internal failure IS a blocking
+    verdict. In observe mode it is a warning to the user (review B3)."""
     from contextlib import ExitStack
 
     if kind not in _EVENT_NAMES:
         raise ValueError(f"unknown hook kind {kind!r}")  # CLI bug, not input
+    observe = False
+    notice: str | None = None
     try:
-        config = load_config(Path(config_path))
-        event = parse_event(stdin.read(), kind)
+        raw_text = stdin.read()
+        try:
+            # A config that stops loading falls back to the last version that
+            # did — a typo must not block (or unguard) every call.
+            config, stale = load_config_or_last_good(Path(config_path))
+        except ConfigError:
+            observe = _declares_observe(config_path)
+            raise
+        if stale is not None and kind == "pre":  # once per call, not twice
+            notice = (
+                f"tollbooth: {stale}, so the last version that loaded is in use. Check it "
+                f"with `tollbooth validate -c {shlex.quote(config_path)}`."
+            )
+        observe = config.mode == "observe"
+        event = parse_event(raw_text, kind)
         with ExitStack() as stack:
             pipeline = _build_pipeline(config, event, stack)
             # D3: open the session in the trail on the first hook invocation of
@@ -256,8 +314,15 @@ def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:
             handler = handle_pre if kind == "pre" else handle_post
             output = handler(event, pipeline)
     except Exception as exc:
-        log.error("hook %s failed closed: %s", kind, type(exc).__name__)
-        output = _fail_closed_output(kind, exc)
+        log.error(
+            "hook %s failed %s: %s",
+            kind, "(observe mode: not blocking)" if observe else "closed", type(exc).__name__,
+        )
+        output = _failure_output(kind, exc, observe=observe, config_path=config_path)
+    if notice is not None:
+        # Joined, never replaced: a failure notice must not be lost.
+        earlier = (output or {}).get("systemMessage")
+        output = {**(output or {}), "systemMessage": f"{notice} {earlier}" if earlier else notice}
     if output is not None:
         json.dump(output, stdout)
         stdout.write("\n")

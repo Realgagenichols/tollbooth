@@ -163,7 +163,9 @@ class Pipeline:
         content: str | None = None,
         observed: str | None = None,
     ):
-        if self.audit is not None:
+        if self.audit is None:
+            return
+        try:
             self.audit.decision(
                 path=path,
                 server=call.server,
@@ -174,6 +176,16 @@ class Pipeline:
                 args=args,
                 content=content,
                 observed=observed,
+            )
+        except Exception as exc:
+            # Review B3: observe mode never blocks, so a trail that cannot be
+            # written must not turn into a failed call. Enforce mode keeps the
+            # failure loud — the caller fails closed. Type only (Pattern 11).
+            if not self.observe:
+                raise
+            log.error(
+                "audit write failed in observe mode (%s); %s/%s forwarded unrecorded",
+                type(exc).__name__, call.server, call.tool,
             )
 
     def _on_failure(self, stage_name: str, call: ToolCall, exc: Exception) -> bool:

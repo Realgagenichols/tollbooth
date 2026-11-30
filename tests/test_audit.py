@@ -962,7 +962,7 @@ class TestPathologicalLines:
             verify_chain(log)
         with pytest.raises(AuditError, match="line 2"):
             query_events(log)
-        with pytest.raises(AuditError, match="line 2"):
+        with pytest.raises(AuditError, match="last line"):
             tail_state(log)
         events, unparsed = read_events_tolerant(log)
         assert (len(events), unparsed) == (1, 1)

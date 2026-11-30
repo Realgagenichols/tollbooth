@@ -298,9 +298,15 @@ def _validate_gateway_config(raw: object, source: str) -> GatewayConfig:
 
 def load_config(path: str | Path) -> GatewayConfig:
     """Load and validate a tollbooth.yaml. Raises ConfigError with a clear message."""
+    return _load_config_bytes(path)[0]
+
+
+def _load_config_bytes(path: str | Path) -> tuple[GatewayConfig, bytes]:
+    """load_config, plus the exact bytes that were validated."""
     path = Path(path)
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        raw_bytes = path.read_bytes()
+        raw_text = raw_bytes.decode("utf-8")
     except OSError as exc:
         raise ConfigError(f"cannot read config {path}: {exc}") from exc
     except UnicodeDecodeError as exc:
@@ -331,7 +337,59 @@ def load_config(path: str | Path) -> GatewayConfig:
                 f"invalid config {path}: rule {rule.name!r} references "
                 f"undefined server {rule.server!r}"
             )
-    return config
+    return config, raw_bytes
+
+
+# -- last version that loaded (review B3) -------------------------------------
+# A typo in the config must not switch the hook off (observe) or block every
+# tool call (enforce). Each successful load in the hook keeps a private copy
+# beside the config; when the config stops loading, that copy is used instead.
+
+
+def last_good_path(path: str | Path) -> Path:
+    path = Path(path)
+    return path.with_name(f"{path.name}.last-good")
+
+
+def remember_good(path: str | Path, current: bytes) -> None:
+    """Keep a private (0600) copy of a config that has just loaded: `current`
+    is the exact bytes that were validated — never a second read, which could
+    pick up a half-saved file. Rewritten only when the content changed; never
+    raises — a copy that cannot be written only means no fallback."""
+    target = last_good_path(path)
+    try:
+        try:
+            if target.read_bytes() == current:
+                return
+        except OSError:
+            pass
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(current)
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+    except OSError:
+        return
+
+
+def load_config_or_last_good(path: str | Path) -> tuple[GatewayConfig, ConfigError | None]:
+    """(config, None) when `path` loads — and its copy is refreshed. When it
+    does not, (the last version that loaded, why the current one does not).
+    Raises the original ConfigError when there is no usable copy."""
+    try:
+        config, validated = _load_config_bytes(path)
+    except ConfigError as exc:
+        try:
+            return load_config(last_good_path(path)), exc
+        except ConfigError:
+            pass
+        raise
+    remember_good(path, validated)
+    return config, None
 
 
 def import_client_config(path: str | Path) -> tuple[GatewayConfig, list[str]]:
