@@ -17,6 +17,14 @@ from tollbooth.config import StdioUpstreamConfig, UpstreamConfig
 
 # (name, action, tool, field, regex, comment). Regexes are YAML single-quoted
 # below (backslashes literal; a ' is escaped as '' by the renderer).
+
+# The rest of ONE shell command: quoted strings are skipped whole (a `;` in a
+# quoted header or an `&` in a URL stays inside the command), and an unquoted
+# `&&`, `||`, `;` or `|` ends it. Rules use this instead of `.*` so a flag in
+# the NEXT command cannot complete a match (`git push … && uv tool install
+# --force` is not a force-push).
+_SAME_COMMAND = r"""(?:'[^']*'|"[^"]*"|(?!&&|\|\||;|\|)[^'"])*"""
+
 _RULES: tuple[tuple[str, str, str, str, str, str], ...] = (
     (
         "no-pipe-to-shell", "deny", "Bash", "command",
@@ -27,16 +35,22 @@ _RULES: tuple[tuple[str, str, str, str, str, str], ...] = (
     ),
     (
         "credential-file-read", "require-approval", "Read", "file_path",
-        r"(/\.ssh/id_[a-z0-9_]+$|/\.aws/credentials$"
+        # (?i): macOS filesystems are case-insensitive — /.AWS/Credentials is
+        # the same file.
+        r"(?i)(/\.ssh/id_[a-z0-9_]+$|/\.aws/credentials$"
         r"|(^|/)\.env(\.(?!example$|sample$|template$)[A-Za-z0-9_-]+)?$"
         r"|/\.netrc$|/\.pgpass$|/\.docker/config\.json$|/\.kube/config$)",
         "Reading a credential file (SSH key, AWS creds, .env, ...).",
     ),
     (
         "credential-file-cat", "require-approval", "Bash", "command",
-        r"\b(cat|less|more|head|tail|bat|cp|scp)\b[^|;&]*"
-        r"(\.ssh/id_[a-z0-9_]+\b(?!\.pub)|\.aws/credentials|\.env\b(?!\.(example|sample|template))"
-        r"|\.netrc|\.pgpass|\.kube/config)",
+        # The reader must be a COMMAND (line start, or after ; & | ( or a
+        # backtick, optionally behind sudo) and the path on the same line,
+        # starting like a path: the word "more" in a heredoc's prose followed
+        # by Python's `o.env[...]` lines later is not `more .env`.
+        r"(?im)(?:^|[;&|(`])\s*(?:sudo\s+)?(cat|less|more|head|tail|bat|cp|scp)\b[^|;&\n]*"
+        r"(?<![\w.])(\.ssh/id_[a-z0-9_]+\b(?!\.pub)|\.aws/credentials"
+        r"|\.env\b(?!\.(example|sample|template))|\.netrc|\.pgpass|\.kube/config)",
         "The same credential files, read through the shell.",
     ),
     (
@@ -47,16 +61,28 @@ _RULES: tuple[tuple[str, str, str, str, str, str], ...] = (
     ),
     (
         "force-push", "require-approval", "Bash", "command",
-        r"\bgit\s+(-\S+(\s+[^-\s]\S*)?\s+)*push\b.*(\s--force\b|\s-f\b|\s\+\S)",
+        r"\bgit\s+(-\S+(\s+[^-\s]\S*)?\s+)*push\b" + _SAME_COMMAND
+        + r"(\s--force\b|\s-f\b|\s\+\S)",
         "Rewriting remote history.",
     ),
     (
         "curl-upload", "require-approval", "Bash", "command",
         # Loopback targets are excluded: posting a fixture to a local dev server
         # is everyday testing, and a noisy first report gets tollbooth removed.
-        r"^(?!.*\b(localhost|127\.0\.0\.1)\b)"
-        r".*\bcurl\b.*(\s(-d|--data(-binary|-raw|-urlencode)?)\s*@|\s-F\s*\S*=@"
-        r"|\s(-T|--upload-file)\s)",
+        # The exclusion applies only when nothing after `curl` names another
+        # host by URL: "localhost" before the command, in a URL path, or beside
+        # a remote URL does not silence the rule, and `localhost:x@evil.com`
+        # is not loopback. (A remote host written WITHOUT a scheme next to a
+        # quoted "localhost" still slips through — a tripwire, not a boundary.)
+        # (?s): continuations and multi-line scripts are one command string.
+        # Every look-ahead stays inside the curl command itself (_SAME_COMMAND):
+        # `curl … && tar -T list` is not an upload.
+        r"(?is)\bcurl\b(?=" + _SAME_COMMAND
+        + r"(\s(-d|--data(-binary|-raw|-urlencode)?)\s*@|\s-F\s*\S*=@|\s(-T|--upload-file)\s))"
+        r"((?=" + _SAME_COMMAND
+        + r"https?://(?!(localhost|127\.0\.0\.1|\[::1\])(:\d+)?([/?#'\"\s]|$)))"
+        r"|(?!" + _SAME_COMMAND
+        + r"[\s'\"](https?://)?(localhost|127\.0\.0\.1|\[::1\])(:\d+)?([/?#'\"\s]|$)))",
         "Uploading a local file with curl to a remote host (an exfiltration shape).",
     ),
 )
