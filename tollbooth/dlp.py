@@ -59,17 +59,86 @@ def luhn_check(number: str) -> bool:
 
 
 _PLACEHOLDER = re.compile(
-    r"^(?:\$\{.*\}|<.*>|\{\{.*\}\}|\[redacted[^\]]*\]|change_?me|todo|placeholder|dummy"
+    r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|<.*>|\{\{.*\}\}|\[redacted[^\]]*\]|change_?me|todo|placeholder|dummy"
     r"|(?:redacted)+|your_.*_here|(?:example_?(?:key)?)+|x{4,}|\*{4,}|•{4,})$",
     re.IGNORECASE,
 )
 _PLACEHOLDER_WORDS = re.compile(r"(?i)your|example|placeholder|redacted|change_?me|x{6,}")
+# Review B4: a REFERENCE to a secret is not the secret. Each exemption is as
+# narrow as its syntax, because every one of them is a way for a real value to pass:
+#  - shell/template expansion: `${…}`, `$(…)`, `{{ … }}`, or a whole `$NAME`
+#    (env-style capitals, or a plain lowercase word) — never inside single
+#    quotes, where a shell does not expand;
+#  - and, for UNQUOTED values only (a quoted value is a literal):
+#    a call or subscript on a digit-free name (`os.environ[`, `getenv(`),
+#    a dotted path ending in a constant or a secret's name
+#    (`process.env.DB_PASSWORD`, `self.password`), or an identifier that names
+#    a secret (`password`, `db_password`, `dbPassword`).
+_SECRET_WORD = r"(?:password|passwd|pwd|secret|token|key)"
 _REFERENCE = re.compile(r"^(?:\$\{|\$\(|\{\{|\$(?:[A-Z_][A-Z0-9_]*|[a-z_]+)[),;]*$)")
+_CODE_EXPRESSION = re.compile(
+    # A WHOLE call or subscript on a digit-free name: `getenv(KEY)`, or one cut off at a quote
+    # or space (`os.environ[`, `os.environ.get(`) whose arguments _call_default_is_real reads.
+    # `Summer(2024)Pass` continues past its bracket, so it is a value, not a call.
+    r"^(?:[A-Za-z_][A-Za-z_.]*[\[(](?:[^()\[\]]*[\])][),;]*)?$"
+    r"|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.(?:[A-Z][A-Z0-9_]*|(?i:[a-z_]*" + _SECRET_WORD
+    + r"[a-z_]*))[),;]*$"
+    r"|(?i:" + _SECRET_WORD + r"|api_?key)[),;]*$"
+    r"|(?=[A-Za-z]*_)(?i:[a-z_]*" + _SECRET_WORD + r"[a-z_]*)[),;]*$"
+    r"|[a-z]+(?:Password|Passwd|Pwd|Secret|Token|Key)[A-Za-z]*[),;]*$)"
+)
+# `${NAME:-default}`, `${NAME-default}`, `${NAME:=default}`, `${NAME=default}`: the default is
+# a literal the shell uses when NAME is unset — a secret written into a reference.
+_SHELL_DEFAULT = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=?+](?P<default>[^}]*)\}")
+_QUOTED = re.compile(r"""(['"])(?P<text>(?:(?!\1).)*)\1""")
+# Regex syntax after `password=`: a command that FINDS or HIDES passwords (sed/grep/perl), not
+# one that contains a password.
+_REGEX_SYNTAX = re.compile(
+    r"^\)|\[\^|\[\[:|\[[^\]]*[A-Za-z0-9]-[A-Za-z0-9][^\]]*\][+*?{]|\\[sSdDwWbB1-9]"
+)
+
+
+def _literal_is_real(text: str) -> bool:
+    return len(text) >= 4 and not _PLACEHOLDER.match(text) and not _REFERENCE.match(text)
+
+
+def _call_default_is_real(match: re.Match[str]) -> bool:
+    """`os.environ.get("X", "Sup3rS3cret")`: the reference's own first argument is a name; any
+    further quoted argument is a default VALUE, read from the rest of the line."""
+    rest = match.string[match.start("value"):].split("\n", 1)[0]
+    depth, end = 0, len(rest)
+    for i, ch in enumerate(rest):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    literals = [m.group("text") for m in _QUOTED.finditer(rest[:end])]
+    return any(_literal_is_real(text) for text in literals[1:])
 
 
 def _assignment_value_is_real(match: re.Match[str]) -> bool:
-    """For key=value matches: reject masked/placeholder values (FP control)."""
-    return not _PLACEHOLDER.match(match.group("value"))
+    """For key=value matches: reject masked/placeholder values and references
+    to a secret held elsewhere (FP control; review B4)."""
+    value = match.group("value")
+    if _REGEX_SYNTAX.search(value):
+        return False
+    # The character just before the value says whether (and how) it was quoted.
+    quote = match.string[match.start("value") - 1 : match.start("value")]
+    if _PLACEHOLDER.match(value):
+        return False
+    default = _SHELL_DEFAULT.match(value)
+    if default and quote != "'":
+        return _literal_is_real(default.group("default"))
+    if quote != "'" and _REFERENCE.match(value):
+        return False
+    if quote in ("'", '"'):
+        return True
+    if _CODE_EXPRESSION.match(value):
+        return _call_default_is_real(match)
+    return True
 
 
 def _token_is_real(match: re.Match[str]) -> bool:
@@ -208,6 +277,17 @@ PATTERNS: list[Pattern] = [
         validator=_assignment_value_is_real,
     ),
     Pattern(
+        # Same finding, second spelling: a command substitution that just prints a literal
+        # (`password=$(echo Sup3r…)`) is that literal. Other substitutions stay references.
+        "password-assignment",
+        re.compile(
+            r"(?i)(?:password|passwd)" + _KEY_END
+            + r"\$\(\s*(?:echo|printf)\s+(?:-[a-z]+\s+)*['\"]?(?P<value>[^\s'\")]{8,})"
+        ),
+        1,
+        validator=lambda m: not _PLACEHOLDER.match(m.group("value")),
+    ),
+    Pattern(
         "bearer-token",
         # Generic: a JWT or provider key carried as a bearer wins the overlap.
         re.compile(r"(?i)\bBearer\s+(?P<value>[A-Za-z0-9._~+/-]{20,}=*)"),
@@ -310,6 +390,10 @@ def _scan(text: str, patterns: list[Pattern] | None = None) -> list[Detection]:
 # results are redacted in place. Both overridable per pattern via config.
 
 REQUEST_ACTIONS = ("block", "allow")
+# Review B4: personal data that is not a secret — a phone number in a README, a
+# contact page, a search result — is allowed in requests and left visible in
+# results by default. `dlp.overrides` turns either direction back on.
+PII_PATTERN_IDS = frozenset({"us-phone"})
 RESULT_ACTIONS = ("redact", "block", "allow")
 
 
@@ -361,7 +445,8 @@ class DlpRequestInterceptor:
         found: set[str] = set()
         for text in _iter_strings(call.args):
             for det in scan(text):
-                if self.overrides.get(det.pattern_id, "block") == "block":
+                default = "allow" if det.pattern_id in PII_PATTERN_IDS else "block"
+                if self.overrides.get(det.pattern_id, default) == "block":
                     found.add(det.pattern_id)
         if found:
             names = ",".join(sorted(found))
@@ -392,7 +477,8 @@ class DlpResultInterceptor:
         _validate_overrides(self.overrides, RESULT_ACTIONS, "result")
 
     def _action(self, pattern_id: str) -> str:
-        return self.overrides.get(pattern_id, "redact")
+        default = "allow" if pattern_id in PII_PATTERN_IDS else "redact"
+        return self.overrides.get(pattern_id, default)
 
     def check_result(self, call: ToolCall, content: str) -> ResultEdit:
         detections = scan(content)
