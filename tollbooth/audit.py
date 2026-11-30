@@ -80,6 +80,9 @@ TAIL_CHUNK = 64 * 1024
 # when such an event follows them and links to the last valid event — and
 # reports them, so a recovery is never a silent repair.
 RECOVERY_EVENT = "chain-recovery"
+# Written by the hook when this session's config digest differs from the one it
+# last recorded: the policy in force changed mid-session (review B1).
+CONFIG_CHANGE_EVENT = "config-change"
 
 
 def _event_seq(line: str) -> int | None:
@@ -346,6 +349,12 @@ def _render_event(event: dict) -> list[str]:
         version = _safe(event.get("gateway_version", "?"))
         digest = _safe(event.get("config_digest", "?"))
         return [f"{ts}  session started — gateway {version}, config {digest[:12]}…"]
+    if kind == CONFIG_CHANGE_EVENT:
+        digest = _safe(event.get("config_digest", "?"))
+        return [f"{ts}  config changed mid-session — now {digest[:12]}…"]
+    if kind == RECOVERY_EVENT:
+        skipped = _safe(event.get("skipped_lines", "?"))
+        return [f"{ts}  audit chain recovered after {skipped} damaged line(s)"]
     target = f"{_safe(event.get('server', '?'))}/{_safe(event.get('tool', '?'))}"
     reason = event.get("reason_id")
     suffix = f" ({_safe(reason)})" if reason else ""
@@ -475,15 +484,23 @@ class AuditLogger:
         if tail.corrupt:
             self._write_event({"event": RECOVERY_EVENT, "skipped_lines": tail.corrupt})
 
-    def _emit(self, fields: dict, *, only_if: Callable[[], bool] | None = None) -> None:
-        # only_if (used by ensure_session_start) is evaluated under the write
-        # lock — and, in file-aware mode, under the flock and AFTER re-seed — so
-        # a check-then-write stays atomic against concurrent hook processes.
+    def _emit(
+        self,
+        fields: dict | Callable[[], dict | None],
+        *,
+        only_if: Callable[[], bool] | None = None,
+    ) -> None:
+        # only_if — and `fields` when it is a callable (None = write nothing) —
+        # is evaluated under the write lock and, in file-aware mode, under the
+        # flock and AFTER re-seed, so a check-then-write stays atomic against
+        # concurrent hook processes (ensure_session_start).
         with self._lock:
             if self._path is None:
                 if only_if is not None and not only_if():
                     return
-                self._write_event(fields)
+                resolved = fields() if callable(fields) else fields
+                if resolved is not None:
+                    self._write_event(resolved)
                 return
             import fcntl  # POSIX-only; deferred so import of this module isn't
 
@@ -496,7 +513,10 @@ class AuditLogger:
                     self._reseed_from_tail()
                 if only_if is not None and not only_if():
                     return
-                self._write_event(fields)
+                resolved = fields() if callable(fields) else fields
+                if resolved is None:
+                    return
+                self._write_event(resolved)
                 self._offset = os.fstat(fd).st_size
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -512,30 +532,31 @@ class AuditLogger:
             }
         )
 
-    def _session_started(self) -> bool:
-        """True if this session id already has a session-start in the log.
+    def _session_digest(self) -> str | None:
+        """The config digest this session last recorded (its session-start, or
+        a later config-change), or None if the session has no session-start.
 
         File-aware mode only; called under the write lock+flock so concurrent
         hook processes serialize on the check and exactly one wins the write."""
         if self._path is None:
-            return False
+            return None
         try:
             # errors="replace": a damaged (non-UTF-8) line must not crash the scan.
             text = self._path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            return False
+            return None
+        digest: str | None = None
         for line in _split_lines(text):
             try:
                 event = json.loads(line)
             except (ValueError, RecursionError):
                 continue  # verify_chain is the integrity backstop, not this scan
-            if (
-                isinstance(event, dict)
-                and event.get("event") == "session-start"
-                and event.get("session") == self.session_id
-            ):
-                return True
-        return False
+            if not isinstance(event, dict) or event.get("session") != self.session_id:
+                continue
+            kind = event.get("event")
+            if kind == "session-start" or (kind == CONFIG_CHANGE_EVENT and digest is not None):
+                digest = str(event.get("config_digest", ""))
+        return digest
 
     def ensure_session_start(self, *, gateway_version: str, config_digest: str) -> None:
         """Emit session-start once per session id (R15 hook path).
@@ -545,15 +566,25 @@ class AuditLogger:
         processes that share one client session id and one log (backlog D3:
         Bash/Read/Write traffic recorded no config_digest at all). Idempotent:
         writes only if this session has no session-start yet — the check runs
-        inside the same flock as the write, so parallel hooks emit exactly one."""
-        self._emit(
-            {
-                "event": "session-start",
-                "gateway_version": gateway_version,
-                "config_digest": config_digest,
-            },
-            only_if=lambda: not self._session_started(),
-        )
+        inside the same flock as the write, so parallel hooks emit exactly one.
+
+        A config that changes mid-session (an enforce → observe flip, say) is
+        recorded where it happens as a `config-change` event (review B1): the
+        session-start digest alone would describe a policy no longer in force."""
+
+        def fields() -> dict | None:
+            recorded = self._session_digest()
+            if recorded is None:
+                return {
+                    "event": "session-start",
+                    "gateway_version": gateway_version,
+                    "config_digest": config_digest,
+                }
+            if recorded != config_digest:
+                return {"event": CONFIG_CHANGE_EVENT, "config_digest": config_digest}
+            return None
+
+        self._emit(fields)
 
     @property
     def records_content(self) -> bool:

@@ -20,6 +20,7 @@ A config that stops loading falls back to the last version that did.
 
 import json
 import logging
+import os
 import shlex
 import sys
 import uuid
@@ -37,12 +38,15 @@ from tollbooth.config import (
     _gateway_command,
     config_digest,
     gateway_version,
+    last_good_path,
     load_config,
     load_config_or_last_good,
 )
 from tollbooth.pipeline import Pipeline, ToolCall
 from tollbooth.plugins import build_interceptors
 from tollbooth.policy import Decision
+from tollbooth.selfprotect import Verdict
+from tollbooth.selfprotect import check as self_protection_check
 
 log = logging.getLogger(__name__)
 
@@ -194,6 +198,36 @@ def _failure_output(kind: str, exc: Exception, *, observe: bool, config_path: st
     )
 
 
+def _self_protection(raw_text: str, config_path: str, audit_log: str | None) -> Verdict | None:
+    """Review B1: may the agent's call touch what keeps tollbooth running?
+    Never lets a crash through silently — a check that cannot finish asks."""
+    try:
+        event = json.loads(raw_text)
+    except (ValueError, RecursionError):
+        return None  # malformed stdin: the normal path reports it
+    if not isinstance(event, dict):
+        return None
+    try:
+        config = Path(config_path).absolute()
+        protected = [config, last_good_path(config)]
+        if audit_log is not None:
+            protected.append(Path(audit_log).absolute())
+        return self_protection_check(event, Path.home(), os.environ, protected)
+    except Exception as exc:  # noqa: BLE001 — a crash must not allow silently
+        log.error("self-protection check failed: %s", type(exc).__name__)
+        return Verdict(
+            "ask",
+            "tollbooth: self-protection could not finish checking this call, so you are "
+            "asked instead.",
+        )
+
+
+def _verdict_output(verdict: Verdict) -> dict:
+    return _hook_output(
+        "pre", {"permissionDecision": verdict.decision, "permissionDecisionReason": verdict.reason}
+    )
+
+
 def _build_pipeline(config: GatewayConfig, event: PreToolUseEvent, stack) -> Pipeline:
     request_interceptors, result_interceptors = build_interceptors(config)
     if config.audit.log is not None:
@@ -283,6 +317,7 @@ def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:
         raise ValueError(f"unknown hook kind {kind!r}")  # CLI bug, not input
     observe = False
     notice: str | None = None
+    guard: Verdict | None = None  # self-protection's answer (pre only); wins over all
     try:
         raw_text = stdin.read()
         try:
@@ -291,7 +326,13 @@ def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:
             config, stale = load_config_or_last_good(Path(config_path))
         except ConfigError:
             observe = _declares_observe(config_path)
+            if kind == "pre":
+                guard = _self_protection(raw_text, config_path, None)
             raise
+        if kind == "pre":
+            # Before anything else, in every mode: observe mode must not be a
+            # way to switch enforcement off (review B1).
+            guard = _self_protection(raw_text, config_path, config.audit.log)
         if stale is not None and kind == "pre":  # once per call, not twice
             notice = (
                 f"tollbooth: {stale}, so the last version that loaded is in use. Check it "
@@ -311,14 +352,23 @@ def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:
                     gateway_version=gateway_version(),
                     config_digest=config_digest(config),
                 )
-            handler = handle_pre if kind == "pre" else handle_post
-            output = handler(event, pipeline)
+            if guard is not None:
+                server, tool = resolve_tool(event.tool_name)
+                call = ToolCall(server=server, tool=tool, args={}, call_id=uuid.uuid4().hex)
+                decision = Decision.DENY if guard.decision == "deny" else Decision.REQUIRE_APPROVAL
+                pipeline._audit("request", call, decision, "self-protection")
+                output = _verdict_output(guard)
+            else:
+                handler = handle_pre if kind == "pre" else handle_post
+                output = handler(event, pipeline)
     except Exception as exc:
         log.error(
             "hook %s failed %s: %s",
             kind, "(observe mode: not blocking)" if observe else "closed", type(exc).__name__,
         )
         output = _failure_output(kind, exc, observe=observe, config_path=config_path)
+        if guard is not None:
+            output = _verdict_output(guard)
     if notice is not None:
         # Joined, never replaced: a failure notice must not be lost.
         earlier = (output or {}).get("systemMessage")
