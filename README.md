@@ -5,7 +5,7 @@
 <p align="center">
   <a href="#"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white"></a>
   <a href="#"><img alt="Built on MCP" src="https://img.shields.io/badge/built%20on-MCP-58A6FF"></a>
-  <a href="#development"><img alt="674 tests" src="https://img.shields.io/badge/tests-674%20passing-3FB950"></a>
+  <a href="#development"><img alt="1002 tests" src="https://img.shields.io/badge/tests-1002%20passing-3FB950"></a>
   <a href="#design-decisions-that-matter"><img alt="Fail-closed by default" src="https://img.shields.io/badge/default-fail--closed-F85149"></a>
   <a href="https://github.com/Realgagenichols/tollbooth/blob/main/LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-8957E5"></a>
 </p>
@@ -19,6 +19,8 @@
 ---
 
 Your AI agent's tool traffic — filesystem writes, shell exec, web fetches, API calls — flows **unmediated** today. There is no control point to deny a dangerous call, stop a secret from leaking out through a tool argument, redact a credential before it lands in the model's context, or produce a compliance-grade record of what the agent actually did.
+
+> tollbooth is still maintained here for security fixes. Its successor, which bundles this firewall with MCP server vetting and a read guard, is [gatehouse](https://github.com/Realgagenichols/gatehouse).
 
 tollbooth is that control point. It's a transparent [MCP](https://modelcontextprotocol.io) proxy: your client points at one server (tollbooth), tollbooth wraps the real upstream servers, and the gateway config file *is* the security boundary.
 
@@ -209,13 +211,16 @@ Enabled by default (`dlp.enabled: true`). Direction-aware: a detection in a tool
 | `aws-access-key` | AWS access key IDs (`AKIA...`) |
 | `aws-secret-key` | AWS secret key assignments |
 | `github-token` | GitHub tokens (`ghp_`, `gho_`, ..., `github_pat_`) |
+| `anthropic-api-key`, `openai-api-key`, `slack-token`, `stripe-key`, `google-api-key` | Provider API keys and live tokens |
+| `jwt` | Signed JSON Web Tokens |
+| `bearer-token` | `Authorization: Bearer …` values |
 | `private-key-pem` | PEM private keys (full block redacted, incl. `ENCRYPTED`) |
 | `connection-string` | DB URLs with credentials (`postgres://user:pass@...`) |
-| `api-key-assignment` | Generic `api_key=...` assignments |
-| `password-assignment` | `password:`/`passwd:`/`pwd=` assignments |
+| `api-key-assignment` | Generic `api_key=...` assignments, including JSON/YAML-quoted keys |
+| `password-assignment` | `password:`/`passwd:`/`pwd=` assignments, including JSON/YAML-quoted keys |
 | `pan` | Payment cards (Visa/MC incl. 2-series/Amex/Discover), Luhn-validated |
 | `ssn` | US Social Security Numbers |
-| `us-phone` | US phone numbers (separators required) |
+| `us-phone` | US phone numbers (separators required) — **allowed and left visible by default** |
 
 Override per pattern and direction:
 
@@ -226,11 +231,13 @@ dlp:
     private-key-pem:
       results: block       # withhold the whole result instead of redacting
     us-phone:
-      requests: allow      # this CRM legitimately sends phone numbers
-      results: allow
+      requests: block      # phone numbers are allowed by default; opt back in
+      results: redact
 ```
 
-Request actions: `block` (default) | `allow`. Result actions: `redact` (default) | `block` | `allow`. Unknown pattern ids or actions fail validation at startup.
+Request actions: `block` (default) | `allow`. Result actions: `redact` (default) | `block` | `allow`. `us-phone` defaults to `allow` in both directions (a phone number in a README or a search result is ordinary content). Unknown pattern ids or actions fail validation at startup.
+
+Invisible characters (zero-width spaces and joiners, bidi controls and the like) are ignored while scanning, so one inside a key does not hide it. A *reference* to a secret is not treated as the secret: `password = os.environ["DB_PASSWORD"]`, `password: ${DB_PASSWORD}` or `api_key: process.env.OPENAI_API_KEY` pass, while a literal default inside one (`${DB_PASSWORD:-…}`) is still caught.
 
 ## Observe mode and `tollbooth report`
 
@@ -287,7 +294,9 @@ tollbooth audit verify --log tollbooth-audit.jsonl
 # OK: 10 event(s), head seq=9 hash=0a8e09b2…, mode=sha256 (unkeyed)
 ```
 
-Record the reported head externally: a log truncated back to an earlier event still verifies on its own, but won't match your recorded head. Set `TOLLBOOTH_AUDIT_KEY` (environment variable, never a flag) to upgrade the chain to HMAC-SHA-256 — then an attacker who can rewrite the whole file still can't forge a valid chain without the key. Verification exit codes: `0` clean, `1` tamper/unreadable finding, `2` usage error.
+Record the reported head externally: a log truncated back to an earlier event still verifies on its own, but won't match your recorded head. Set `TOLLBOOTH_AUDIT_KEY` (environment variable, never a flag) to upgrade the chain to HMAC-SHA-256 and sign each line with its own HMAC — then an attacker who can rewrite the file, including its newest event, still can't forge a valid log without the key. (Lines written by 0.4.0 and earlier carry no signature; they still verify as a leading run, and `verify` says how many.) Verification exit codes: `0` clean, `1` tamper/unreadable finding, `2` usage error.
+
+A damaged line — a torn write, or garbage appended to the log — does not stop logging: the next writer keeps the damage, starts a new chain segment after it with a `chain-recovery` event that links to the last valid event, and `audit verify` reports the gap (exit `1`) instead of calling the log clean.
 
 ### Payload recording & session replay
 
@@ -354,11 +363,21 @@ The same policy + DLP engine runs as Claude Code [PreToolUse/PostToolUse hooks](
 - **pre** — `deny` → `permissionDecision: "deny"` naming the rule; `require-approval` → `"ask"` with the approvable message; `allow` → **no output**, deferring to Claude Code's own permission prompt (tollbooth never auto-approves).
 - **post** — DLP redactions come back via `updatedToolOutput`; a per-pattern `block` override replaces the output with a withholding message.
 
-Native tools route as server `claude` (e.g. a rule for server `claude`, tool `Bash`); MCP tools arrive as `mcp__{server}__{tool}` and route as `(server, tool)`. Any internal error — malformed stdin, broken config, a pipeline crash — fails closed and never echoes input values. Audit events append under Claude's `session_id`, with cross-process locking so concurrent hook invocations keep the hash chain intact.
+Native tools route as server `claude` (e.g. a rule for server `claude`, tool `Bash`); MCP tools arrive as `mcp__{server}__{tool}` and route as `(server, tool)`. In enforce mode any internal error — malformed stdin, a broken config, a pipeline crash, an audit log that can't be written — fails closed, names the file to fix, and never echoes input values. In observe mode the same errors are shown to you as a message and the call goes ahead. A config that stops loading (a YAML typo, say) falls back to the last version that loaded — kept as a private `<config>.last-good` copy beside it — and every call says so until it's fixed; a missing audit directory is created. Audit events append under Claude's `session_id`, with cross-process locking so concurrent hook invocations keep the hash chain intact.
 
 ```bash
 tollbooth emit-config --claude-hooks -c tollbooth.yaml   # merge into .claude/settings.json
 ```
+
+### Self-protection
+
+In hook mode the agent could otherwise switch tollbooth off with its own tools — flip `mode: enforce` to `observe`, truncate the audit log, or delete the hooks. So before anything else, in every mode, the pre hook denies:
+
+- file-tool writes (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`) to `~/.config/tollbooth/` (or `$XDG_CONFIG_HOME/tollbooth/`), the config passed with `-c` and its last-good copy, the audit log, and the OAuth token store — `~`, relative paths, `..` and symlinks are resolved;
+- edits to a Claude Code settings file that would remove or alter tollbooth's hook entries, switch all hooks off, or change `PATH`/`HOME`/`XDG_*`/`TOLLBOOTH_*`-style environment variables (other settings edits are untouched);
+- shell commands that literally spell one of those paths, write a settings file, or run `tollbooth init` / `tollbooth uninstall`.
+
+Shell matching is deliberately literal: `cd ~/.config && rm -rf tollbooth`, globs, and paths built at run time get past it, because deeper parsing blocked too much ordinary work. The audit chain remains the backstop, and a config change mid-session is recorded as a `config-change` event. Run `init`/`uninstall` and config edits yourself.
 
 ## Design decisions that matter
 
@@ -380,6 +399,7 @@ Stated plainly, because a security tool that overclaims is worse than one that d
 - **Prompt-injection detection is a reference, not production-grade.** The shipped detector proves the plugin interface; it matches a small set of instruction-override heuristics and *will* miss real attacks. Treat it as an integration example.
 - **tollbooth governs tool traffic, not the LLM API itself.** It does not see or modify model completions.
 - **Non-tool MCP traffic** (resources, prompts) is proxied transparently but **not yet scanned** — a later milestone.
+- **Self-protection matches shell commands literally.** See [Self-protection](#self-protection): it stops the obvious ways an agent could disable tollbooth, not a determined shell script.
 - **Local, single-process.** No graphical UI and no hosted/multi-tenant deployment; tollbooth runs alongside the client.
 
 ## Architecture
@@ -406,7 +426,7 @@ Stack: the official `mcp` Python SDK, `pydantic`, and `pyyaml` — no other runt
 ## Development
 
 ```bash
-uv run pytest          # 674 tests, incl. real-subprocess gateway + OAuth E2E
+uv run pytest          # 1002 tests, incl. real-subprocess gateway + OAuth E2E
 uv run ruff check .    # lint
 ```
 
