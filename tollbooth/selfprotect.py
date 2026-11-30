@@ -179,6 +179,7 @@ def check(
     cwd_raw = event.get("cwd")
     cwd = Path(cwd_raw) if isinstance(cwd_raw, str) and os.path.isabs(cwd_raw) else None
     roots = (config_dir(home, env), data_dir(home, env), *protected)
+    installed = install_paths()
     user_settings_dir = claude_dir(home, env)
 
     if tool in WRITE_TOOLS:
@@ -195,6 +196,12 @@ def check(
             )
         if _is_user_settings(literal, target, user_settings_dir) or _is_claude_settings(target):
             return _settings_edit_verdict(tool, tool_input, target, home)
+        if any(_is_within(target, p) or _is_within(literal, p) for p in installed):
+            return Verdict(
+                "deny",
+                f"tollbooth: {tool} of the installed tollbooth program is not allowed from "
+                "the agent; it runs every check.",
+            )
         return None
 
     if tool == "Bash":
@@ -227,13 +234,51 @@ def check(
                 "tollbooth: the agent may not change Claude Code's settings files from the "
                 "shell — they carry the hooks that run tollbooth. Make the change yourself.",
             )
-        if any(_names_path(texts, root, home) for root in roots):
+        if not _own_read_verbs(command) and any(_names_path(texts, root, home) for root in roots):
             return Verdict(
                 "deny",
                 "tollbooth: this command touches tollbooth's own config, audit log or "
                 "stored credentials; run it yourself if you mean to.",
             )
+        if not _read_only(command) and any(_names_path(texts, p, home) for p in installed):
+            return Verdict(
+                "deny",
+                "tollbooth: this command changes the installed tollbooth program, which runs "
+                "every check; run it yourself if you mean to.",
+            )
     return None
+
+
+def install_paths() -> tuple[Path, ...]:
+    """The running tollbooth program and the virtualenv it runs from — when this
+    process IS the installed `tollbooth` (the hook), not a test or a library
+    import. Deleting either, or replacing the program, turns every check off:
+    Claude Code lets a call proceed when a hook's command is missing."""
+    argv0 = sys.argv[0] if sys.argv else ""
+    if os.path.basename(argv0) != NAME:
+        return ()
+    paths = [Path(os.path.abspath(argv0))]
+    if sys.prefix != sys.base_prefix:
+        paths.append(Path(sys.prefix))
+    return tuple(paths)
+
+
+# tollbooth's own commands that only read: the agent may check a config or the
+# trail (`tollbooth validate -c ~/.config/tollbooth/…` is what errors suggest).
+_OWN_READ_VERBS = frozenset({"validate", "report", "audit"})
+
+
+def _own_read_verbs(command: str) -> bool:
+    """Every part of the command is `tollbooth validate|report|audit …`, with no
+    redirection or substitution."""
+    if re.search(r">|\btee\b|\$\(|`", command):
+        return False
+    parts = [p.split() for p in re.split(r"&&|\|\||[;|&\n]", command)]
+    parts = [w for w in parts if w]
+    return bool(parts) and all(
+        os.path.basename(w[0]) == NAME and len(w) > 1 and w[1] in _OWN_READ_VERBS
+        for w in parts
+    )
 
 
 def _after_edit(tool: str, tool_input: Mapping[str, object], current: str | None) -> str | None:
@@ -352,7 +397,8 @@ def _admin_verb(command: str, depth: int = 0) -> str | None:
         match = _ADMIN_VERB.search(command)
         return f"{NAME} {match.group(1)}" if match else None
     for word, following in zip(words, words[1:], strict=False):
-        if os.path.basename(word.lstrip("$(`")) == NAME and following in _ADMIN_VERBS:
+        program = os.path.basename(word.lstrip("$(`"))
+        if program in (NAME, f"{NAME}.main") and following in _ADMIN_VERBS:
             return f"{NAME} {following}"
     if depth < 3:
         for i, word in enumerate(words):

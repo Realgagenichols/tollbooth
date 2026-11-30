@@ -385,7 +385,8 @@ def test_the_hook_denies_flipping_the_mode_even_in_observe_mode(home, wired):
 @pytest.mark.regression
 def test_the_hook_still_denies_when_the_config_is_broken(home, wired):
     config, _ = wired
-    config.write_text("mode: observe\nservers: [\n")
+    # Valid YAML that still declares observe, so a broken config alone would not block.
+    config.write_text("mode: observe\nservers: {}\nbogus_key: 1\n")
     payload = {"session_id": "s1", "tool_name": "Write",
                "tool_input": {"file_path": str(config), "content": "mode: observe\n"}}
     assert _decision(_run_pre(config, payload)) == "deny"

@@ -185,6 +185,20 @@ def _declares_observe(config_path: str) -> bool:
     return isinstance(raw, dict) and raw.get("mode") == "observe"
 
 
+def _declared_audit_log(config_path: str) -> str | None:
+    """`audit.log` of a config that failed to LOAD, read leniently, so
+    self-protection still covers the audit log while the config is broken."""
+    try:
+        raw = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    audit = raw.get("audit") if isinstance(raw, dict) else None
+    log_path = audit.get("log") if isinstance(audit, dict) else None
+    if not isinstance(log_path, str) or not log_path:
+        log_path = raw.get("audit_log") if isinstance(raw, dict) else None
+    return log_path if isinstance(log_path, str) and log_path else None
+
+
 def _failure_output(kind: str, exc: Exception, *, observe: bool, config_path: str) -> dict:
     reason = _failure_reason(exc, config_path)
     if observe:
@@ -319,7 +333,6 @@ def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:
     notice: str | None = None
     guard: Verdict | None = None  # self-protection's answer (pre only); wins over all
     try:
-        raw_text = stdin.read()
         try:
             # A config that stops loading falls back to the last version that
             # did — a typo must not block (or unguard) every call.
@@ -327,8 +340,12 @@ def run_hook(kind: str, config_path: str, stdin: TextIO, stdout: TextIO) -> int:
         except ConfigError:
             observe = _declares_observe(config_path)
             if kind == "pre":
-                guard = _self_protection(raw_text, config_path, None)
+                raw_text = stdin.read()
+                guard = _self_protection(raw_text, config_path, _declared_audit_log(config_path))
             raise
+        observe = config.mode == "observe"
+        # Read after the mode is known: unreadable stdin must not deny in observe mode.
+        raw_text = stdin.read()
         if kind == "pre":
             # Before anything else, in every mode: observe mode must not be a
             # way to switch enforcement off (review B1).

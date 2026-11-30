@@ -5,7 +5,7 @@
 <p align="center">
   <a href="#"><img alt="Python 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white"></a>
   <a href="#"><img alt="Built on MCP" src="https://img.shields.io/badge/built%20on-MCP-58A6FF"></a>
-  <a href="#development"><img alt="1002 tests" src="https://img.shields.io/badge/tests-1002%20passing-3FB950"></a>
+  <a href="#development"><img alt="1019 tests" src="https://img.shields.io/badge/tests-1019%20passing-3FB950"></a>
   <a href="#design-decisions-that-matter"><img alt="Fail-closed by default" src="https://img.shields.io/badge/default-fail--closed-F85149"></a>
   <a href="https://github.com/Realgagenichols/tollbooth/blob/main/LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-8957E5"></a>
 </p>
@@ -376,6 +376,9 @@ In hook mode the agent could otherwise switch tollbooth off with its own tools �
 - file-tool writes (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`) to `~/.config/tollbooth/` (or `$XDG_CONFIG_HOME/tollbooth/`), the config passed with `-c` and its last-good copy, the audit log, and the OAuth token store — `~`, relative paths, `..` and symlinks are resolved;
 - edits to a Claude Code settings file that would remove or alter tollbooth's hook entries, switch all hooks off, or change `PATH`/`HOME`/`XDG_*`/`TOLLBOOTH_*`-style environment variables (other settings edits are untouched);
 - shell commands that literally spell one of those paths, write a settings file, or run `tollbooth init` / `tollbooth uninstall`.
+- changes to the installed `tollbooth` program and its virtualenv (when the hook runs as the installed binary).
+
+`tollbooth validate`, `report` and `audit` may still be run on those files.
 
 Shell matching is deliberately literal: `cd ~/.config && rm -rf tollbooth`, globs, and paths built at run time get past it, because deeper parsing blocked too much ordinary work. The audit chain remains the backstop, and a config change mid-session is recorded as a `config-change` event. Run `init`/`uninstall` and config edits yourself.
 
@@ -426,7 +429,7 @@ Stack: the official `mcp` Python SDK, `pydantic`, and `pyyaml` — no other runt
 ## Development
 
 ```bash
-uv run pytest          # 1002 tests, incl. real-subprocess gateway + OAuth E2E
+uv run pytest          # 1019 tests, incl. real-subprocess gateway + OAuth E2E
 uv run ruff check .    # lint
 ```
 

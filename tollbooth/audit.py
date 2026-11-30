@@ -534,6 +534,9 @@ class AuditLogger:
         if tail.unterminated:
             # Never append an event onto a torn line — that would lose it too.
             self._stream.write("\n")
+            # Flushed under the flock: a buffered newline left behind when this
+            # emit then writes nothing would be written twice (cold review).
+            self._stream.flush()
         if tail.corrupt:
             self._write_event({"event": RECOVERY_EVENT, "skipped_lines": tail.corrupt})
 
