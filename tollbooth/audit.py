@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import threading
 import uuid
 from collections.abc import Callable
@@ -183,6 +184,10 @@ class ChainHead:
     # Damage the chain was restarted after. The links hold, but events may be
     # missing where each run sits — callers must surface these, never hide them.
     recovered: tuple[Recovery, ...] = ()
+    # Keyed verification only: leading lines written before tollbooth signed each
+    # line (0.4.0 and earlier). Their content is covered by the chain only up to
+    # the first signed line.
+    unsigned_legacy: int = 0
 
 
 def verify_chain(path: str | Path, key: bytes | None = None) -> ChainHead:
@@ -201,6 +206,8 @@ def verify_chain(path: str | Path, key: bytes | None = None) -> ChainHead:
     events = 0
     recovered: list[Recovery] = []
     damaged: list[int] = []  # line numbers of a run not (yet) followed by a recovery
+    signed_seen = False
+    unsigned_legacy = 0
 
     def invalid(lineno: int) -> AuditError:
         return AuditError(
@@ -237,6 +244,24 @@ def verify_chain(path: str | Path, key: bytes | None = None) -> ChainHead:
                 f"audit chain broken: {path} line {lineno} — prev hash mismatch "
                 "(an earlier event was modified, deleted, or reordered)"
             )
+        if key is not None:
+            # Review W4: the chain authenticates a line only through the NEXT
+            # line's `prev`, so the newest line needs its own signature. Lines
+            # from before signing existed are accepted only as a leading run.
+            if _MAC_SUFFIX.search(line) is not None:
+                if not _mac_ok(line, key):
+                    raise AuditError(
+                        f"audit chain broken: {path} line {lineno} — line signature mismatch "
+                        "(the event was modified, or signed with another key)"
+                    )
+                signed_seen = True
+            elif signed_seen:
+                raise AuditError(
+                    f"audit chain broken: {path} line {lineno} — line is not signed "
+                    "(the event was modified after it was written)"
+                )
+            else:
+                unsigned_legacy += 1
         prev = _line_digest(line, key)
         expected_seq = seq + 1
     if damaged:
@@ -246,6 +271,7 @@ def verify_chain(path: str | Path, key: bytes | None = None) -> ChainHead:
         seq=expected_seq - 1 if events else None,
         digest=prev,
         recovered=tuple(recovered),
+        unsigned_legacy=unsigned_legacy,
     )
 
 
@@ -392,6 +418,33 @@ def audit_key_from_env() -> bytes | None:
     return raw.encode("utf-8") if raw else None
 
 
+_MAC_SUFFIX = re.compile(r',"mac":"([0-9a-f]{64})"\}$')
+
+
+def _mac_key(key: bytes) -> bytes:
+    """A key of its own for per-line signatures, derived from the audit key, so
+    the two uses (chain links, line signatures) never share one."""
+    return hmac.new(key, b"tollbooth audit line signature", hashlib.sha256).digest()
+
+
+def _sign(line: str, key: bytes | None) -> str:
+    """With a key, append the line's own HMAC as its last field (review W4)."""
+    if key is None:
+        return line
+    mac = hmac.new(_mac_key(key), line.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f'{line[:-1]},"mac":"{mac}"}}'
+
+
+def _mac_ok(line: str, key: bytes) -> bool:
+    """Whether the line ends in a signature that matches it."""
+    match = _MAC_SUFFIX.search(line)
+    if match is None:
+        return False
+    body = line[: match.start()] + "}"
+    expected = hmac.new(_mac_key(key), body.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, match.group(1))
+
+
 def _line_digest(line: str, key: bytes | None) -> str:
     """Chain hash of one event line (no trailing newline), over UTF-8 bytes."""
     data = line.encode("utf-8")
@@ -458,7 +511,7 @@ class AuditLogger:
         }
         # default=str: a payload value that isn't JSON-native must not
         # crash the trail (full mode records arbitrary tool args).
-        line = json.dumps(event, ensure_ascii=False, default=str)
+        line = _sign(json.dumps(event, ensure_ascii=False, default=str), self._key)
         self._stream.write(line + "\n")
         self._stream.flush()
         self._prev = _line_digest(line, self._key)

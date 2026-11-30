@@ -339,6 +339,12 @@ def cmd_audit_verify(log_path: str) -> int:
         )
         return 1
     mode = "hmac-sha256 (keyed)" if key else "sha256 (unkeyed)"
+    if head.unsigned_legacy:
+        print(
+            f"tollbooth: note: the first {head.unsigned_legacy} event(s) predate per-line "
+            "signatures (tollbooth 0.4.0 and earlier); they verify through the chain only",
+            file=sys.stderr,
+        )
     if head.seq is None:
         print(f"OK: 0 events, mode={mode}")
     else:
