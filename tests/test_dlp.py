@@ -96,8 +96,8 @@ class TestPatternLibrary:
             ("us-phone", "fax: 415-555-2671", "415-555-2671"),
             (
                 "api-key-assignment",
-                "api_key=sk_live_abcdef123456789012345",
-                "sk_live_abcdef123456789012345",
+                "api_key=tb_key_abcdef1234567890123456",
+                "tb_key_abcdef1234567890123456",
             ),
             (
                 # D5: quotes stay outside the value span, so redaction preserves them.
@@ -274,7 +274,7 @@ class TestDlpResultInterceptor:
         assert set(parsed) == {"aws_access_key_id", "aws_secret_access_key"}
 
     def test_redaction_keeps_surrounding_quotes(self):
-        edit = self.check('api_key: "sk_live_abcdef123456789012345"')
+        edit = self.check('api_key: "tb_key_abcdef1234567890123456"')
         # Opening and closing quotes survive; only the value is replaced — and a
         # quoted marker parses back as a plain string, not a flow sequence.
         assert edit.content == 'api_key: "[REDACTED-IN-TRANSIT:api-key-assignment]"'

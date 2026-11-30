@@ -39,7 +39,8 @@ class Pattern:
     id: str
     regex: re.Pattern[str]
     specificity: int
-    validator: Callable[[str], bool] | None = None
+    # Receives the regex match; False drops it (placeholders, references).
+    validator: Callable[[re.Match[str]], bool] | None = None
 
 
 def luhn_check(number: str) -> bool:
@@ -58,16 +59,33 @@ def luhn_check(number: str) -> bool:
 
 
 _PLACEHOLDER = re.compile(
-    r"^(?:\$\{.*\}|<.*>|\{\{.*\}\}|change_?me|todo|placeholder|dummy"
-    r"|your_.*_here|x{4,}|\*{4,}|•{4,})$",
+    r"^(?:\$\{.*\}|<.*>|\{\{.*\}\}|\[redacted[^\]]*\]|change_?me|todo|placeholder|dummy"
+    r"|(?:redacted)+|your_.*_here|(?:example_?(?:key)?)+|x{4,}|\*{4,}|•{4,})$",
     re.IGNORECASE,
 )
+_PLACEHOLDER_WORDS = re.compile(r"(?i)your|example|placeholder|redacted|change_?me|x{6,}")
+_REFERENCE = re.compile(r"^(?:\$\{|\$\(|\{\{|\$(?:[A-Z_][A-Z0-9_]*|[a-z_]+)[),;]*$)")
 
 
-def _assignment_value_is_real(match: str) -> bool:
+def _assignment_value_is_real(match: re.Match[str]) -> bool:
     """For key=value matches: reject masked/placeholder values (FP control)."""
-    value = re.split(r"[=:]", match, maxsplit=1)[1].strip().strip("'\"")
-    return not _PLACEHOLDER.match(value)
+    return not _PLACEHOLDER.match(match.group("value"))
+
+
+def _token_is_real(match: re.Match[str]) -> bool:
+    """For prefixed provider tokens: documentation stand-ins (`sk-xxxx…`,
+    `sk-your-key-here`) share the prefix but not the entropy — a real token
+    mixes digits with at least 8 distinct characters and names no placeholder."""
+    token = match.group()
+    return (
+        any(c.isdigit() for c in token)
+        and len(set(token)) >= 8
+        and not _PLACEHOLDER_WORDS.search(token)
+    )
+
+
+def _bearer_is_real(match: re.Match[str]) -> bool:
+    return _token_is_real(match) and not _REFERENCE.match(match.group("value"))
 
 
 # PAN brand formats (Visa / Mastercard incl. 2-series / Amex / Discover), Luhn-gated.
@@ -89,6 +107,11 @@ _PRIVATE_KEY = (
     rf"(?:[\s\S]*?-----END\s+{_PEM_KIND}PRIVATE\s+KEY-----)?"
 )
 
+# After a key name: an optional closing quote (JSON/YAML-quoted keys; escaped
+# as `\"` when the JSON sits inside a shell string), the delimiter, and the
+# value's optional opening quote.
+_KEY_END = r"""\\?['"]?\s*[=:]\s*\\?['"]?"""
+
 PATTERNS: list[Pattern] = [
     # Exact-format secrets — specificity 3.
     Pattern("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), 3),
@@ -96,17 +119,55 @@ PATTERNS: list[Pattern] = [
         "github-token",
         re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{60,}\b"),
         3,
+        validator=_token_is_real,
+    ),
+    Pattern(
+        "anthropic-api-key",
+        re.compile(r"(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{32,}"),
+        3,
+        validator=_token_is_real,
+    ),
+    Pattern(
+        "openai-api-key",
+        # Legacy keys are one alphanumeric run; scoped keys carry a named
+        # prefix. `sk-ant-…` matches neither branch, so the two ids never tie.
+        re.compile(
+            r"(?<![A-Za-z0-9_-])sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{32,}"
+            r"|[A-Za-z0-9]{32,})"
+        ),
+        3,
+        validator=_token_is_real,
+    ),
+    Pattern(
+        "slack-token", re.compile(r"\bxox[abpr]-[A-Za-z0-9-]{20,}"), 3, validator=_token_is_real
+    ),
+    Pattern(
+        "stripe-key", re.compile(r"\b[sr]k_live_[A-Za-z0-9]{20,}"), 3, validator=_token_is_real
+    ),
+    Pattern(
+        "google-api-key",
+        re.compile(r"\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"),
+        3,
+        validator=_token_is_real,
+    ),
+    Pattern(
+        "jwt",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+        3,
+        validator=_token_is_real,
     ),
     Pattern("private-key-pem", re.compile(_PRIVATE_KEY), 3),
     # Structured formats with validation/required context — specificity 2.
     Pattern(
         "aws-secret-key",
         re.compile(
-            r"(?i)(?:aws_secret_access_key|aws_secret)\s*[=:]\s*['\"]?(?P<value>[A-Za-z0-9/+=]{40})"
+            r"(?i)(?:aws_secret_access_key|aws_secret)" + _KEY_END
+            + r"(?P<value>[A-Za-z0-9/+=]{40})"
         ),
         2,
+        validator=_assignment_value_is_real,
     ),
-    Pattern("pan", re.compile(_PAN), 2, validator=luhn_check),
+    Pattern("pan", re.compile(_PAN), 2, validator=lambda m: luhn_check(m.group())),
     Pattern(
         "connection-string",
         # Credentials (user:pass@) required: a plain DB URL is not sensitive.
@@ -127,8 +188,8 @@ PATTERNS: list[Pattern] = [
     Pattern(
         "api-key-assignment",
         re.compile(
-            r"(?i)(?:api[_-]?key|apikey|api[_-]?secret|api[_-]?token)\s*[=:]\s*"
-            r"['\"]?(?P<value>[A-Za-z0-9_-]{20,})"
+            r"(?i)(?:api[_-]?key|apikey|api[_-]?secret|api[_-]?token)" + _KEY_END
+            + r"(?P<value>[A-Za-z0-9_-]{20,})"
         ),
         1,
         validator=_assignment_value_is_real,
@@ -137,9 +198,21 @@ PATTERNS: list[Pattern] = [
         "password-assignment",
         # `pwd:` is shell-output noise (the command, working dirs) — pwd only
         # counts with `=`; password/passwd accept `=` or `:`.
-        re.compile(r"(?i)(?:(?:password|passwd)\s*[=:]|pwd\s*=)\s*['\"]?(?P<value>[^\s'\"]{8,})"),
+        # The value may not END in a backslash: inside a shell string the closing
+        # quote arrives escaped (`\"`), and that escape is not part of the secret.
+        re.compile(
+            r"(?i)(?:(?:password|passwd)" + _KEY_END
+            + r"|pwd\s*=\s*['\"]?)(?P<value>[^\s'\"]{7,}[^\s'\"\\])"
+        ),
         1,
         validator=_assignment_value_is_real,
+    ),
+    Pattern(
+        "bearer-token",
+        # Generic: a JWT or provider key carried as a bearer wins the overlap.
+        re.compile(r"(?i)\bBearer\s+(?P<value>[A-Za-z0-9._~+/-]{20,}=*)"),
+        1,
+        validator=_bearer_is_real,
     ),
 ]
 
@@ -160,7 +233,39 @@ def redaction_marker(pattern_id: str) -> str:
     return f"[{REDACTED_MARKER}:{pattern_id}]"
 
 
+# Characters that render as nothing: every Unicode format character (category Cf: zero-width
+# space and joiners, bidi controls, tag characters), variation selectors, and the fillers that
+# display blank. One inside a key splits it for the regexes while the key still works once
+# cleaned. Generated from the Unicode 15 database; tests/test_dlp_keys.py checks it still
+# covers every Cf character.
+_INVISIBLE = re.compile(
+    "[\u00ad\u034f\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u115f-\u1160"
+    "\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f"
+    "\ufeff\uffa0\ufff9-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f"
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f"
+    "\U000e0100-\U000e01ef]"
+)
+
+
 def scan(text: str, patterns: list[Pattern] | None = None) -> list[Detection]:
+    """Scan `text` as if invisible characters were not there; spans index `text` as given
+    and cover any invisible characters inside the value, so redaction removes them too."""
+    if _INVISIBLE.search(text) is None:
+        return _scan(text, patterns)
+    # One pass over the invisible runs: the kept index list maps each character of the
+    # cleaned text back to its place in `text`.
+    keep: list[int] = []
+    last = 0
+    for run in _INVISIBLE.finditer(text):
+        keep.extend(range(last, run.start()))
+        last = run.end()
+    keep.extend(range(last, len(text)))
+    found = _scan(_INVISIBLE.sub("", text), patterns)
+    return [Detection(d.pattern_id, keep[d.start], keep[d.end - 1] + 1)
+            for d in found if d.end > d.start]
+
+
+def _scan(text: str, patterns: list[Pattern] | None = None) -> list[Detection]:
     """Scan `text`, returning non-overlapping detections ordered by position (R6).
 
     Overlap suppression: a more-specific match claims its span; overlapping
@@ -178,7 +283,7 @@ def scan(text: str, patterns: list[Pattern] | None = None) -> list[Detection]:
     for pattern in patterns:
         has_value = "value" in pattern.regex.groupindex
         for match in pattern.regex.finditer(text):
-            if pattern.validator is not None and not pattern.validator(match.group()):
+            if pattern.validator is not None and not pattern.validator(match):
                 continue
             if has_value and match.group("value") is not None:
                 rstart, rend = match.start("value"), match.end("value")
